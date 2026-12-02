@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::time::Duration;
 
-use crate::timer::{Phase, Plan};
+use crate::timer::{Mode, Phase, Plan};
 
 pub const APP_DIR: &str = "taskbar-focus";
 pub const CONFIG_FILE: &str = "config.toml";
@@ -75,6 +75,46 @@ fn default_presets() -> Vec<Preset> {
     ]
 }
 
+/// Which mode the taskbar widget opens in when no previous session is active.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum DefaultMode {
+    Focus,
+    #[default]
+    Timer,
+}
+
+impl From<DefaultMode> for Mode {
+    fn from(m: DefaultMode) -> Self {
+        match m {
+            DefaultMode::Focus => Mode::Focus,
+            DefaultMode::Timer => Mode::Timer,
+        }
+    }
+}
+
+/// Size preset for the taskbar-docked capsule.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PillSize {
+    #[default]
+    Large,
+    Small,
+}
+
+/// Which end of the taskbar the fitted capsule snaps to by default.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskbarDock {
+    #[default]
+    Left,
+    Right,
+}
+
+fn default_true() -> bool {
+    true
+}
+
 /// What to do with a running timer when the machine wakes from sleep.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "snake_case")]
@@ -102,6 +142,16 @@ pub struct Behavior {
     /// Re-arm an interrupted session when the app restarts.
     pub restore_session_on_restart: bool,
     pub wake_policy: WakePolicy,
+    /// Auto-pause a running Focus or Timer when the machine sleeps, locks,
+    /// enters a screensaver, or shuts down.
+    #[serde(default = "default_true")]
+    pub auto_pause_on_away: bool,
+    /// Launch automatically when signing in to Windows (`HKCU\...\Run`).
+    #[serde(default = "default_true")]
+    pub start_with_windows: bool,
+    /// Startup mode when no saved session is restored.
+    #[serde(default)]
+    pub default_mode: DefaultMode,
 }
 
 impl Default for Behavior {
@@ -112,8 +162,11 @@ impl Default for Behavior {
             auto_start_focus: true,
             repeat_cycles: true,
             strict_focus: false,
-            restore_session_on_restart: false,
-            wake_policy: WakePolicy::IgnoreSleep,
+            restore_session_on_restart: true,
+            wake_policy: WakePolicy::Pause,
+            auto_pause_on_away: true,
+            start_with_windows: true,
+            default_mode: DefaultMode::Focus,
         }
     }
 }
@@ -182,17 +235,34 @@ pub struct Display {
     /// Saved position and size of the compact window: `[x, y, width, height]`.
     /// Absent until the user has moved or resized it.
     pub mini_geometry: Option<[i32; 4]>,
+
+    /// Size preset for the taskbar capsule (`large` or `small`).
+    #[serde(default)]
+    pub pill_size: PillSize,
+
+    /// Automatically size and align the capsule inside the Windows taskbar.
+    #[serde(default = "default_true")]
+    pub fit_to_taskbar: bool,
+
+    /// Pin/lock the capsule in place so clicks never accidentally drag or resize it.
+    #[serde(default)]
+    pub lock_position: bool,
+
+    /// Default dock side inside the taskbar (`left` or `right`).
+    #[serde(default)]
+    pub taskbar_dock: TaskbarDock,
 }
 
 impl Default for Display {
     fn default() -> Self {
         Self {
             mini_window: true,
-            // On by default. The Windows taskbar is itself a top-most window,
-            // so without this the compact window sinks behind it and cannot be
-            // parked over the taskbar at all.
             always_on_top: true,
             mini_geometry: None,
+            pill_size: PillSize::Large,
+            fit_to_taskbar: true,
+            lock_position: false,
+            taskbar_dock: TaskbarDock::Left,
         }
     }
 }
@@ -330,6 +400,14 @@ impl Alerts {
     }
 }
 
+fn default_reset_hotkey() -> String {
+    "Ctrl+Alt+R".into()
+}
+
+fn default_switch_mode_hotkey() -> String {
+    "Ctrl+Alt+M".into()
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Hotkeys {
@@ -337,6 +415,10 @@ pub struct Hotkeys {
     /// Accelerator strings like "Ctrl+Alt+F"; empty disables that binding.
     pub toggle: String,
     pub skip: String,
+    #[serde(default = "default_reset_hotkey")]
+    pub reset: String,
+    #[serde(default = "default_switch_mode_hotkey")]
+    pub switch_mode: String,
 }
 
 impl Default for Hotkeys {
@@ -345,6 +427,8 @@ impl Default for Hotkeys {
             enabled: true,
             toggle: "Ctrl+Alt+F".into(),
             skip: "Ctrl+Alt+B".into(),
+            reset: default_reset_hotkey(),
+            switch_mode: default_switch_mode_hotkey(),
         }
     }
 }
@@ -352,6 +436,8 @@ impl Default for Hotkeys {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
+    #[serde(default)]
+    pub config_version: u32,
     pub active_preset: String,
     pub presets: Vec<Preset>,
     pub behavior: Behavior,
@@ -366,6 +452,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            config_version: 1,
             active_preset: "Pomodoro 25/5".into(),
             presets: default_presets(),
             behavior: Behavior::default(),
@@ -435,6 +522,13 @@ impl Config {
             Ok(mut c) => {
                 if c.presets.is_empty() {
                     c.presets = default_presets();
+                }
+                if c.config_version < 1 {
+                    c.config_version = 1;
+                    c.behavior.default_mode = DefaultMode::Timer;
+                    c.behavior.restore_session_on_restart = true;
+                    c.behavior.wake_policy = WakePolicy::Pause;
+                    let _ = c.save();
                 }
                 c
             }

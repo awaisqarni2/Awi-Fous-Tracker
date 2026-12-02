@@ -4,3 +4,4 @@
 pub mod dnd;
 pub mod registry;
 pub mod sound;
+pub mod startup;

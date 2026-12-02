@@ -13,8 +13,8 @@ pub fn report() -> String {
     let mut s = String::new();
     let v = env!("CARGO_PKG_VERSION");
     s.push_str(&format!(
-        "taskbar-focus {v} - what this program does to your system\n\
-         =========================================================\n\n"
+        "Awi Focus Tracker {v} by Awais Qarni (awi) - what this program does to your system\n\
+         ==================================================================================\n\n"
     ));
 
     s.push_str(
@@ -148,16 +148,30 @@ pub fn report() -> String {
         "WHAT IT NEVER DOES\n  \
          - No network access of any kind. No telemetry, opt-in or otherwise.\n  \
          - No elevation; the manifest requests asInvoker.\n  \
-         - No installation, no services created, no scheduled tasks, no autostart\n    \
-           entries, no changes outside HKCU and your own %APPDATA%.\n  \
+         - No background services created, no scheduled tasks, no changes\n    \
+           outside HKCU and your own %APPDATA%.\n  \
          - Does not read, modify or transmit your notification content, nor your\n    \
            Windows priority-app or priority-contact list.\n  \
          - No code injection, no hooking, no driver, no child processes.\n\n",
     );
 
+    s.push_str(&format!(
+        "STARTUP & SESSION PROTECTION\n  \
+         - Windows sign-in auto-start (HKCU\\{}\\TaskbarFocus): {}\n  \
+         - Registers WTSRegisterSessionNotification (NOTIFY_FOR_THIS_SESSION)\n    \
+           to pause running timers when you lock your screen, sleep, enter\n    \
+           a screensaver, or shut down, preserving your elapsed/remaining time.\n\n",
+        crate::os::startup::RUN_KEY_PATH,
+        if cfg.behavior.start_with_windows {
+            "ENABLED"
+        } else {
+            "disabled"
+        }
+    ));
+
     s.push_str(
         "OTHER SYSTEM INTERACTION\n  \
-         - Registers global hotkeys (default Ctrl+Alt+F / Ctrl+Alt+B) via\n    \
+         - Registers global hotkeys (default Ctrl+Alt+F / B / R / M) via\n    \
            RegisterHotKey. It does not install a keyboard hook and cannot see\n    \
            any other keystrokes.\n  \
          - Adds a notification-area icon and shows notifications through it,\n    \

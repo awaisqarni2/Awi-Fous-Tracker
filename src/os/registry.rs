@@ -106,6 +106,54 @@ impl Key {
         let v = wide(value);
         unsafe { RegSetValueExW(self.0, PCWSTR(v.as_ptr()), None, REG_BINARY, Some(data)) }.is_ok()
     }
+
+    pub fn set_string(&self, value: &str, text: &str) -> bool {
+        let v = wide(value);
+        let units = wide(text);
+        let bytes = unsafe {
+            std::slice::from_raw_parts(units.as_ptr() as *const u8, units.len() * 2)
+        };
+        unsafe { RegSetValueExW(self.0, PCWSTR(v.as_ptr()), None, REG_SZ, Some(bytes)) }.is_ok()
+    }
+
+    pub fn get_string(&self, value: &str) -> Option<String> {
+        let v = wide(value);
+        let mut size = 0u32;
+        let mut ty = REG_VALUE_TYPE::default();
+        unsafe {
+            RegQueryValueExW(
+                self.0,
+                PCWSTR(v.as_ptr()),
+                None,
+                Some(&mut ty),
+                None,
+                Some(&mut size),
+            )
+            .ok()
+            .ok()?;
+            if (ty != REG_SZ && ty != REG_EXPAND_SZ) || size < 2 {
+                return None;
+            }
+            let mut buf = vec![0u16; (size as usize).div_ceil(2)];
+            RegQueryValueExW(
+                self.0,
+                PCWSTR(v.as_ptr()),
+                None,
+                Some(&mut ty),
+                Some(buf.as_mut_ptr() as *mut u8),
+                Some(&mut size),
+            )
+            .ok()
+            .ok()?;
+            let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+            Some(String::from_utf16_lossy(&buf[..len]))
+        }
+    }
+
+    pub fn delete_value(&self, value: &str) -> bool {
+        let v = wide(value);
+        unsafe { RegDeleteValueW(self.0, PCWSTR(v.as_ptr())) }.is_ok()
+    }
 }
 
 impl Drop for Key {

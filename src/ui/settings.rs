@@ -35,7 +35,9 @@ use windows::Win32::UI::Controls::{
 use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetFocus, SetFocus};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use crate::config::{Config, LengthPreset, Preset, WakePolicy};
+use crate::config::{
+    Config, DefaultMode, LengthPreset, PillSize, Preset, TaskbarDock, WakePolicy,
+};
 use crate::ui::app::App;
 use crate::ui::wide;
 
@@ -59,6 +61,7 @@ const ID_FOCUS: usize = 102;
 const ID_SHORT: usize = 103;
 const ID_LONG: usize = 104;
 const ID_SESSIONS: usize = 105;
+const ID_DEFAULT_MODE: usize = 106;
 
 const ID_SEQUENCE: usize = 110;
 const ID_AUTO_BREAK: usize = 111;
@@ -67,6 +70,8 @@ const ID_REPEAT_CYCLES: usize = 116;
 const ID_STRICT: usize = 113;
 const ID_RESTORE_SESSION: usize = 114;
 const ID_WAKE: usize = 115;
+const ID_AUTO_PAUSE_AWAY: usize = 117;
+const ID_START_WITH_WINDOWS: usize = 118;
 
 const ID_DND: usize = 120;
 const ID_DND_SHORT_BREAK: usize = 121;
@@ -74,6 +79,10 @@ const ID_MUTE_TRAY: usize = 122;
 const ID_MUTE_WINDOW: usize = 123;
 const ID_MINI: usize = 131;
 const ID_TOPMOST: usize = 132;
+const ID_PILL_SIZE: usize = 133;
+const ID_FIT_TASKBAR: usize = 134;
+const ID_LOCK_POS: usize = 135;
+const ID_TASKBAR_DOCK: usize = 136;
 
 const ID_NOTIFY: usize = 140;
 const ID_N_FS: usize = 141;
@@ -95,6 +104,8 @@ const ID_S_BE: usize = 154;
 const ID_HOTKEYS: usize = 160;
 const ID_HK_TOGGLE: usize = 161;
 const ID_HK_SKIP: usize = 162;
+const ID_HK_RESET: usize = 163;
+const ID_HK_SWITCH_MODE: usize = 164;
 
 /// The pages, in the order they appear in the navigation list.
 const PAGES: [&str; 7] = [
@@ -103,7 +114,7 @@ const PAGES: [&str; 7] = [
     "Notifications",
     "Do Not Disturb",
     "Sounds",
-    "Timer window",
+    "Taskbar bar",
     "Hotkeys",
 ];
 
@@ -285,7 +296,7 @@ pub fn open(owner: HWND, app: *mut App) -> Option<HWND> {
         };
         let _ = AdjustWindowRect(&mut rc, style, false);
 
-        let title = wide("Taskbar-Focus Settings");
+        let title = wide("Awi Focus Tracker Settings — by Awais Qarni (awi)");
         let hwnd = CreateWindowExW(
             WINDOW_EX_STYLE::default(),
             class.as_pcwstr(),
@@ -1015,6 +1026,21 @@ unsafe fn build_rows(r: &mut Rows, st: &State, cfg: &Config) {
     let p = st.presets[st.current.min(st.presets.len() - 1)].clone();
     let names: Vec<&str> = st.presets.iter().map(|p| p.name.as_str()).collect();
 
+    r.header(PAGE_TIMER, "Startup mode");
+    r.combo(
+        "\u{E916}",
+        ID_DEFAULT_MODE,
+        "Default mode",
+        &["Focus session", "Timer (Stopwatch)"],
+        match cfg.behavior.default_mode {
+            DefaultMode::Focus => 0,
+            DefaultMode::Timer => 1,
+        },
+        "Which mode opens first when no previous session is restored.",
+        "Focus session runs Pomodoro intervals with optional Do Not Disturb. \
+         Timer runs a clean count-up stopwatch.",
+    );
+
     r.header(PAGE_TIMER, "Preset");
     r.combo(
         "\u{E8FD}",
@@ -1112,12 +1138,30 @@ unsafe fn build_rows(r: &mut Rows, st: &State, cfg: &Config) {
          so a stray click cannot end it. Breaks are never guarded.",
     );
     r.check(
+        "\u{E769}",
+        ID_AUTO_PAUSE_AWAY,
+        "Auto-pause on sleep, lock, or screensaver",
+        cfg.behavior.auto_pause_on_away,
+        "Protects your active Focus or Timer progress when you step away.",
+        "Automatically pauses any running Focus session or Timer when Windows sleeps, \
+         locks, starts a screensaver, or shuts down.",
+    );
+    r.check(
         "\u{E81C}",
         ID_RESTORE_SESSION,
-        "Restore an interrupted session on restart",
+        "Restore paused sessions on restart",
         cfg.behavior.restore_session_on_restart,
-        "It always comes back paused, never running.",
-        "If the app closes mid-session, bring the remaining time back next time it starts.",
+        "Brings back both Focus and Timer progress paused until you resume or reset.",
+        "Saves running or paused Focus and Timer progress across restarts and shutdowns, \
+         always returning paused.",
+    );
+    r.check(
+        "\u{E7B5}",
+        ID_START_WITH_WINDOWS,
+        "Start automatically with Windows",
+        cfg.behavior.start_with_windows,
+        "Launches quietly into the taskbar when you sign in.",
+        "Registers Taskbar-Focus in your per-user Windows Startup list (no admin required).",
     );
     r.combo(
         "\u{E7E8}",
@@ -1134,8 +1178,7 @@ unsafe fn build_rows(r: &mut Rows, st: &State, cfg: &Config) {
             WakePolicy::Pause => 2,
         },
         "What a running timer does when the machine wakes up.",
-        "Counting the time asleep means a 25 minute session started before a two \
-         hour nap is simply over.",
+        "Pause the timer keeps your remaining time intact until you resume.",
     );
 
     r.header(PAGE_NOTIFICATIONS, "Windows notifications");
@@ -1313,25 +1356,63 @@ unsafe fn build_rows(r: &mut Rows, st: &State, cfg: &Config) {
         "Play a cue when a break completes.",
     );
 
-    r.header(PAGE_WINDOW, "Compact timer");
+    r.header(PAGE_WINDOW, "Taskbar bar");
     r.check(
         "\u{E7F4}",
         ID_MINI,
-        "Show the compact timer window",
+        "Show the taskbar bar",
         cfg.display.mini_window,
-        "A small resizable countdown you can click to start or pause.",
-        "Drag its edges to shrink it to roughly the height of a taskbar button, \
-         or make it large. Click it to start or pause.",
+        "Shows the Focus / Timer capsule directly on your taskbar.",
+        "Click the clock to start, pause, or resume. Click the mode pill to switch \
+         between Focus and Timer while preserving both.",
     );
     r.sub_check(
         "\u{E718}",
         ID_TOPMOST,
         "Keep it above other windows",
         cfg.display.always_on_top,
-        "Needs the compact timer window. Stays visible over other apps.",
+        "Required to remain visible over the Windows taskbar.",
+    );
+    r.combo(
+        "\u{E740}",
+        ID_PILL_SIZE,
+        "Bar size",
+        &["Large (default)", "Small (compact)"],
+        match cfg.display.pill_size {
+            PillSize::Large => 0,
+            PillSize::Small => 1,
+        },
+        "Choose between the full-label Large pill or the compact Small pill.",
+        "Small reduces width and hides full words for tighter taskbars.",
+    );
+    r.sub_check(
+        "\u{E9A6}",
+        ID_FIT_TASKBAR,
+        "Fit cleanly inside the taskbar",
+        cfg.display.fit_to_taskbar,
+        "Matches taskbar height and keeps the capsule aligned vertically inside it.",
+    );
+    r.sub_check(
+        "\u{E72E}",
+        ID_LOCK_POS,
+        "Lock / pin position in taskbar",
+        cfg.display.lock_position,
+        "Pins the capsule in place so clicks never accidentally drag or resize it.",
+    );
+    r.combo(
+        "\u{E8A9}",
+        ID_TASKBAR_DOCK,
+        "Taskbar side",
+        &["Left", "Right (near clock)"],
+        match cfg.display.taskbar_dock {
+            TaskbarDock::Left => 0,
+            TaskbarDock::Right => 1,
+        },
+        "Where the capsule docks when fitted to the taskbar.",
+        "Choose Left or Right (beside the system tray).",
     );
     r.note(
-        "The tray icon always stays visible; these are extra readouts.",
+        "The tray icon always stays visible; these settings configure the taskbar capsule.",
         2,
     );
 
@@ -1358,6 +1439,22 @@ unsafe fn build_rows(r: &mut Rows, st: &State, cfg: &Config) {
         "Skip to next",
         &cfg.hotkeys.skip,
         "For example Ctrl+Alt+B. Leave blank to disable.",
+        "A modifier is required.",
+    );
+    r.field(
+        "\u{E72C}",
+        ID_HK_RESET,
+        "Reset timer",
+        &cfg.hotkeys.reset,
+        "For example Ctrl+Alt+R. Leave blank to disable.",
+        "A modifier is required.",
+    );
+    r.field(
+        "\u{E8AB}",
+        ID_HK_SWITCH_MODE,
+        "Switch Focus / Timer",
+        &cfg.hotkeys.switch_mode,
+        "For example Ctrl+Alt+M. Leave blank to disable.",
         "A modifier is required.",
     );
 }
@@ -1737,11 +1834,19 @@ unsafe fn sync_dependencies(pane: HWND) {
     }
     set_enabled(ID_FLASH_LENGTH, checked(pane, ID_ALERT_FLASH));
 
-    set_enabled(ID_TOPMOST, checked(pane, ID_MINI));
+    let mini = checked(pane, ID_MINI);
+    let fit = checked(pane, ID_FIT_TASKBAR);
+    set_enabled(ID_TOPMOST, mini);
+    set_enabled(ID_PILL_SIZE, mini);
+    set_enabled(ID_FIT_TASKBAR, mini);
+    set_enabled(ID_LOCK_POS, mini);
+    set_enabled(ID_TASKBAR_DOCK, mini && fit);
 
     let hotkeys = checked(pane, ID_HOTKEYS);
     set_enabled(ID_HK_TOGGLE, hotkeys);
     set_enabled(ID_HK_SKIP, hotkeys);
+    set_enabled(ID_HK_RESET, hotkeys);
+    set_enabled(ID_HK_SWITCH_MODE, hotkeys);
 }
 
 unsafe fn checked(parent: HWND, id: usize) -> bool {
@@ -1826,7 +1931,13 @@ unsafe fn collect(st: &mut State, save_as_new: bool) -> Result<Config, &'static 
     cfg.behavior.auto_start_focus = checked(pane, ID_AUTO_FOCUS);
     cfg.behavior.repeat_cycles = checked(pane, ID_REPEAT_CYCLES);
     cfg.behavior.strict_focus = checked(pane, ID_STRICT);
+    cfg.behavior.auto_pause_on_away = checked(pane, ID_AUTO_PAUSE_AWAY);
     cfg.behavior.restore_session_on_restart = checked(pane, ID_RESTORE_SESSION);
+    cfg.behavior.start_with_windows = checked(pane, ID_START_WITH_WINDOWS);
+    cfg.behavior.default_mode = match combo_index(pane, ID_DEFAULT_MODE) {
+        1 => DefaultMode::Timer,
+        _ => DefaultMode::Focus,
+    };
     cfg.behavior.wake_policy = match combo_index(pane, ID_WAKE) {
         1 => WakePolicy::IgnoreSleep,
         2 => WakePolicy::Pause,
@@ -1839,6 +1950,20 @@ unsafe fn collect(st: &mut State, save_as_new: bool) -> Result<Config, &'static 
     cfg.dnd.mute_window = checked(pane, ID_MUTE_WINDOW);
     cfg.display.mini_window = checked(pane, ID_MINI);
     cfg.display.always_on_top = checked(pane, ID_TOPMOST);
+    cfg.display.pill_size = match combo_index(pane, ID_PILL_SIZE) {
+        1 => PillSize::Small,
+        _ => PillSize::Large,
+    };
+    cfg.display.fit_to_taskbar = checked(pane, ID_FIT_TASKBAR);
+    cfg.display.lock_position = checked(pane, ID_LOCK_POS);
+    let new_dock = match combo_index(pane, ID_TASKBAR_DOCK) {
+        1 => TaskbarDock::Right,
+        _ => TaskbarDock::Left,
+    };
+    if new_dock != cfg.display.taskbar_dock {
+        cfg.display.mini_geometry = None;
+    }
+    cfg.display.taskbar_dock = new_dock;
 
     cfg.notifications.enabled = checked(pane, ID_NOTIFY);
     cfg.notifications.events.focus_start = checked(pane, ID_N_FS);
@@ -1861,6 +1986,8 @@ unsafe fn collect(st: &mut State, save_as_new: bool) -> Result<Config, &'static 
     cfg.hotkeys.enabled = checked(pane, ID_HOTKEYS);
     cfg.hotkeys.toggle = text_of(pane, ID_HK_TOGGLE).trim().to_string();
     cfg.hotkeys.skip = text_of(pane, ID_HK_SKIP).trim().to_string();
+    cfg.hotkeys.reset = text_of(pane, ID_HK_RESET).trim().to_string();
+    cfg.hotkeys.switch_mode = text_of(pane, ID_HK_SWITCH_MODE).trim().to_string();
 
     Ok(cfg)
 }
@@ -1911,13 +2038,17 @@ unsafe fn restore_defaults(st: &mut State) {
         (ID_AUTO_FOCUS, d.behavior.auto_start_focus),
         (ID_REPEAT_CYCLES, d.behavior.repeat_cycles),
         (ID_STRICT, d.behavior.strict_focus),
+        (ID_AUTO_PAUSE_AWAY, d.behavior.auto_pause_on_away),
         (ID_RESTORE_SESSION, d.behavior.restore_session_on_restart),
+        (ID_START_WITH_WINDOWS, d.behavior.start_with_windows),
         (ID_DND, d.dnd.enabled),
         (ID_DND_SHORT_BREAK, d.dnd.keep_on_short_break),
         (ID_MUTE_TRAY, d.dnd.mute_tray_icon),
         (ID_MUTE_WINDOW, d.dnd.mute_window),
         (ID_MINI, d.display.mini_window),
         (ID_TOPMOST, d.display.always_on_top),
+        (ID_FIT_TASKBAR, d.display.fit_to_taskbar),
+        (ID_LOCK_POS, d.display.lock_position),
         (ID_NOTIFY, d.notifications.enabled),
         (ID_N_FS, d.notifications.events.focus_start),
         (ID_N_FE, d.notifications.events.focus_end),
@@ -1935,6 +2066,27 @@ unsafe fn restore_defaults(st: &mut State) {
         (ID_HOTKEYS, d.hotkeys.enabled),
     ] {
         set_checked(pane, id, v);
+    }
+    if let Ok(h) = GetDlgItem(Some(pane), ID_DEFAULT_MODE as i32) {
+        let sel = match d.behavior.default_mode {
+            DefaultMode::Focus => 0,
+            DefaultMode::Timer => 1,
+        };
+        SendMessageW(h, CB_SETCURSEL, Some(WPARAM(sel)), None);
+    }
+    if let Ok(h) = GetDlgItem(Some(pane), ID_PILL_SIZE as i32) {
+        let sel = match d.display.pill_size {
+            PillSize::Large => 0,
+            PillSize::Small => 1,
+        };
+        SendMessageW(h, CB_SETCURSEL, Some(WPARAM(sel)), None);
+    }
+    if let Ok(h) = GetDlgItem(Some(pane), ID_TASKBAR_DOCK as i32) {
+        let sel = match d.display.taskbar_dock {
+            TaskbarDock::Left => 0,
+            TaskbarDock::Right => 1,
+        };
+        SendMessageW(h, CB_SETCURSEL, Some(WPARAM(sel)), None);
     }
     if let Ok(h) = GetDlgItem(Some(pane), ID_WAKE as i32) {
         let sel = match d.behavior.wake_policy {
@@ -1955,6 +2107,8 @@ unsafe fn restore_defaults(st: &mut State) {
     for (id, v) in [
         (ID_HK_TOGGLE, d.hotkeys.toggle),
         (ID_HK_SKIP, d.hotkeys.skip),
+        (ID_HK_RESET, d.hotkeys.reset),
+        (ID_HK_SWITCH_MODE, d.hotkeys.switch_mode),
     ] {
         if let Ok(h) = GetDlgItem(Some(pane), id as i32) {
             let t = wide(&v);
@@ -2142,7 +2296,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 }
                 (
                     ID_SEQUENCE | ID_NOTIFY | ID_ALERT_OVERLAY | ID_ALERT_FLASH | ID_DND | ID_MUTE
-                    | ID_MINI | ID_HOTKEYS | ID_S_FS | ID_S_FE | ID_S_BS | ID_S_BE,
+                    | ID_MINI | ID_FIT_TASKBAR | ID_HOTKEYS | ID_S_FS | ID_S_FE | ID_S_BS | ID_S_BE,
                     BN_CLICKED,
                 ) => sync_dependencies(st.pane),
                 (ID_SAVE, _) | (ID_SAVE_AS, _) => match collect(st, id == ID_SAVE_AS) {

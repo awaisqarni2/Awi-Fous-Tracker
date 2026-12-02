@@ -17,23 +17,23 @@ fn main() {
     {
         let version = env!("CARGO_PKG_VERSION");
         let mut res = winresource::WindowsResource::new();
-        res.set("ProductName", "taskbar-focus")
-            .set("FileDescription", "Taskbar Focus")
-            .set("CompanyName", "taskbar-focus contributors (open source)")
+        res.set("ProductName", "Awi Focus Tracker")
+            .set("FileDescription", "Awi Focus Tracker by Awais Qarni (awi)")
+            .set("CompanyName", "Awais Qarni (awi)")
             .set(
                 "LegalCopyright",
-                "MIT licensed. Copyright (c) 2026 contributors",
+                "MIT licensed. Copyright (c) 2026 Awais Qarni (awi)",
             )
             .set("OriginalFilename", "taskbar-focus.exe")
-            .set("InternalName", "taskbar-focus")
+            .set("InternalName", "Awi Focus Tracker")
             .set("ProductVersion", version)
             .set("FileVersion", version)
             .set(
                 "Comments",
-                "Open source focus timer. Optionally switches Windows Do Not \
-                 Disturb on during focus sessions and off during breaks; run \
-                 with --explain for details. Requires no administrator rights. \
-                 Source: https://github.com/yoelrosenthal/taskbar-focus",
+                "Awi Focus Tracker by Awais Qarni (awi). Focus session and live stopwatch \
+                 timer in the Windows taskbar. Optionally switches Windows Do Not Disturb \
+                 on during focus sessions and off during breaks; run with --explain for \
+                 details. Requires no administrator rights.",
             )
             .set_manifest_file("taskbar-focus.manifest")
             .set_icon("focus-app-icons/icon.ico");

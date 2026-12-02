@@ -4,6 +4,8 @@
 //! `taskbar-focus.exe --start` from a script controls the timer already in the
 //! tray instead of launching a rival copy.
 
+use crate::timer::Mode;
+
 /// A single instruction, from the command line or from another instance.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Command {
@@ -11,6 +13,9 @@ pub enum Command {
     Run,
     StartFocus,
     StartBreak,
+    StartTimer,
+    SetMode(Mode),
+    Reset,
     Stop,
     Pause,
     Resume,
@@ -34,6 +39,10 @@ impl Command {
             Command::Run => "run".into(),
             Command::StartFocus => "start".into(),
             Command::StartBreak => "break".into(),
+            Command::StartTimer => "timer".into(),
+            Command::SetMode(Mode::Focus) => "mode:focus".into(),
+            Command::SetMode(Mode::Timer) => "mode:timer".into(),
+            Command::Reset => "reset".into(),
             Command::Stop => "stop".into(),
             Command::Pause => "pause".into(),
             Command::Resume => "resume".into(),
@@ -52,6 +61,10 @@ impl Command {
             "run" => Command::Run,
             "start" => Command::StartFocus,
             "break" => Command::StartBreak,
+            "timer" => Command::StartTimer,
+            "mode:focus" => Command::SetMode(Mode::Focus),
+            "mode:timer" => Command::SetMode(Mode::Timer),
+            "reset" => Command::Reset,
             "stop" => Command::Stop,
             "pause" => Command::Pause,
             "resume" => Command::Resume,
@@ -75,9 +88,9 @@ impl Command {
 }
 
 pub const HELP: &str = concat!(
-    "taskbar-focus ",
+    "Awi Focus Tracker ",
     env!("CARGO_PKG_VERSION"),
-    r#" - a focus/Pomodoro timer for the Windows tray.
+    r#" by Awais Qarni (awi) - Focus & Timer tracker for the Windows taskbar.
 
 USAGE:
     taskbar-focus.exe [COMMAND]
@@ -89,6 +102,10 @@ to call from scripts and shortcuts.
 COMMANDS:
     --start             Start (or restart) a focus session
     --break             Start a break now
+    --timer             Start the count-up stopwatch timer
+    --mode <focus|timer>
+                        Switch between Focus session and Timer modes
+    --reset             Reset the current focus interval or timer
     --stop              Stop the current session and go idle
     --pause             Pause the current session
     --resume            Resume a paused session
@@ -118,6 +135,8 @@ where
     let cmd = match arg {
         "--start" | "--focus" => Command::StartFocus,
         "--break" => Command::StartBreak,
+        "--timer" | "--stopwatch" => Command::StartTimer,
+        "--reset" => Command::Reset,
         "--stop" => Command::Stop,
         "--pause" => Command::Pause,
         "--resume" => Command::Resume,
@@ -127,6 +146,20 @@ where
         "-h" | "--help" | "/?" => Command::Help,
         "-V" | "--version" => Command::Version,
         "--explain" => Command::Explain,
+        "--mode" => {
+            let mode = it
+                .next()
+                .ok_or_else(|| ParseError("--mode needs `focus` or `timer`".into()))?;
+            match mode.as_ref().trim().to_ascii_lowercase().as_str() {
+                "focus" => Command::SetMode(Mode::Focus),
+                "timer" | "stopwatch" => Command::SetMode(Mode::Timer),
+                other => {
+                    return Err(ParseError(format!(
+                        "unrecognised mode `{other}` (expected `focus` or `timer`)"
+                    )))
+                }
+            }
+        }
         "--preset" => {
             let name = it
                 .next()
@@ -162,6 +195,10 @@ mod tests {
             Command::Run,
             Command::StartFocus,
             Command::StartBreak,
+            Command::StartTimer,
+            Command::SetMode(Mode::Focus),
+            Command::SetMode(Mode::Timer),
+            Command::Reset,
             Command::Stop,
             Command::Pause,
             Command::Resume,

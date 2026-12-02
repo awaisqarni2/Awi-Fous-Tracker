@@ -11,7 +11,7 @@ use crate::config::{Config, WakePolicy};
 use crate::os::dnd::worker::DndWorker;
 use crate::os::dnd::DndOutcome;
 use crate::session;
-use crate::timer::{Cmd, Effect, Phase, State, Timer};
+use crate::timer::{Cmd, Effect, Mode, Phase, State, Timer};
 use std::time::{Duration, Instant};
 
 /// Which sound/notification an event maps to.
@@ -70,6 +70,8 @@ pub struct Orchestrator {
     pending_notifications: Vec<UiEvent>,
     /// Ticks to wait before reading the system state again.
     dnd_poll_in: u32,
+    /// Ticks to wait before persisting active elapsed/remaining progress.
+    session_save_in: u32,
 }
 
 /// How often the live Do Not Disturb state is re-read, in ticks - every two
@@ -77,6 +79,11 @@ pub struct Orchestrator {
 /// responsive than that, and the state can also change behind our back when the
 /// user toggles Do Not Disturb themselves.
 const DND_POLL_TICKS: u32 = 4;
+
+/// How often an active running session is persisted to disk, in ticks (every
+/// 5 seconds at the UI's 500ms tick), so sudden power loss or fast shutdown
+/// cannot lose hours of tracked work.
+const SESSION_SAVE_TICKS: u32 = 10;
 
 /// Time for Windows to render a submitted notification before DND can hide it.
 const DND_ENGAGE_GRACE: Duration = Duration::from_secs(2);
@@ -96,6 +103,7 @@ impl Orchestrator {
             dnd_release_pending: false,
             pending_notifications: Vec::new(),
             dnd_poll_in: 0,
+            session_save_in: SESSION_SAVE_TICKS,
         }
     }
 
@@ -107,6 +115,9 @@ impl Orchestrator {
     pub fn dnd_status(&self) -> &'static str {
         if !self.config.dnd.enabled {
             return "muting is switched off";
+        }
+        if self.timer.state().is_stopwatch() {
+            return "notifications on during timer";
         }
         if self.dnd_engaged {
             return "notifications muted";
@@ -153,6 +164,9 @@ impl Orchestrator {
         let cmd = match command {
             Command::StartFocus => Cmd::Start(Phase::Focus),
             Command::StartBreak => Cmd::Start(Phase::ShortBreak),
+            Command::StartTimer => Cmd::StartTimer,
+            Command::SetMode(m) => Cmd::SetMode(*m),
+            Command::Reset => Cmd::Reset,
             Command::Stop => Cmd::Stop,
             Command::Pause => Cmd::Pause,
             Command::Resume => Cmd::Resume,
@@ -192,6 +206,7 @@ impl Orchestrator {
             if self.config.behavior.wake_policy == WakePolicy::Pause
                 && self.timer.state().is_running()
             {
+                crate::audit::log("auto-pause: sleep/wake");
                 out.extend(self.apply(Cmd::Pause));
                 out.push(UiEvent::Warn(format!(
                     "Paused: the machine was asleep for {}.",
@@ -203,6 +218,15 @@ impl Orchestrator {
 
         if !elapsed.delta.is_zero() {
             out.extend(self.apply(Cmd::Tick(elapsed.delta)));
+        }
+
+        if self.timer.state().is_running() {
+            if self.session_save_in == 0 {
+                session::save(&self.timer);
+                self.session_save_in = SESSION_SAVE_TICKS;
+            } else {
+                self.session_save_in -= 1;
+            }
         }
         out
     }
@@ -352,12 +376,21 @@ impl Orchestrator {
                         }
                     }
                 }
-                Effect::WentIdle | Effect::Paused(_) | Effect::Resumed(_) => {}
+                Effect::WentIdle
+                | Effect::Paused(_)
+                | Effect::Resumed(_)
+                | Effect::TimerStarted
+                | Effect::TimerPaused
+                | Effect::TimerResumed
+                | Effect::TimerReset
+                | Effect::TimerStopped
+                | Effect::ModeChanged(_) => {}
             }
         }
 
         self.reconcile_dnd(&mut out);
         session::save(&self.timer);
+        self.session_save_in = SESSION_SAVE_TICKS;
         out.push(UiEvent::Refresh);
         out
     }
@@ -444,7 +477,10 @@ impl Orchestrator {
     /// Longer form for the tray tooltip.
     pub fn tooltip(&self) -> String {
         match self.timer.state() {
-            State::Idle => "taskbar-focus - idle".into(),
+            State::Idle => match self.timer.mode() {
+                Mode::Focus => "Awi Focus Tracker - Focus (idle)".into(),
+                Mode::Timer => "Awi Focus Tracker - Timer (00:00)".into(),
+            },
             State::Running {
                 phase, remaining, ..
             } => format!("{} - {} left", phase.label(), human_duration(*remaining)),
@@ -455,6 +491,12 @@ impl Orchestrator {
                 phase.label(),
                 human_duration(*remaining)
             ),
+            State::StopwatchRunning { elapsed } => {
+                format!("Timer - running, {}", mmss(*elapsed))
+            }
+            State::StopwatchPaused { elapsed } => {
+                format!("Timer - paused, {}", mmss(*elapsed))
+            }
         }
     }
 }

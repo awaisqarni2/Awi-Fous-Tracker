@@ -74,10 +74,11 @@ fn main() {
     let first_run = config::is_first_run();
     let config = config::Config::load();
     let timer = if config.behavior.restore_session_on_restart {
-        session::restore().unwrap_or_default()
+        session::restore()
+            .unwrap_or_else(|| timer::Timer::with_mode(config.behavior.default_mode.into()))
     } else {
         session::clear();
-        timer::Timer::new()
+        timer::Timer::with_mode(config.behavior.default_mode.into())
     };
 
     audit::log_start(config.dnd.enabled);

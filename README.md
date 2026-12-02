@@ -1,154 +1,130 @@
 <div align="center">
 
-<img src="focus-app-icons/icon-256.png" width="120" alt="Taskbar-Focus app icon">
+<img src="focus-app-icons/icon-256.png" width="120" alt="Awi Focus Tracker app icon">
 
-# Taskbar-Focus
+# Awi Focus Tracker
 
-[![Crates.io](https://img.shields.io/crates/v/taskbar-focus?logo=rust&label=crates.io)](https://crates.io/crates/taskbar-focus)
-[![CI](https://github.com/yoelrosenthal/taskbar-focus/actions/workflows/ci.yml/badge.svg)](https://github.com/yoelrosenthal/taskbar-focus/actions/workflows/ci.yml)
+**by Awais Qarni (awi)**
+
 [![License: MIT](https://img.shields.io/badge/license-MIT-007ec6)](LICENSE)
 [![Rust: stable](https://img.shields.io/badge/rust-stable-e57324)](https://www.rust-lang.org/)
 [![Platform: Windows](https://img.shields.io/badge/platform-Windows-0078D4)](#install)
 [![Offline-first](https://img.shields.io/badge/offline-first-4c1)](#privacy-and-local-data)
 
-**A lightweight focus timer for Windows with automatic Do Not Disturb.**
+**A lightweight Timer & Focus Session tracker docked directly on the Windows taskbar, with automatic Do Not Disturb and zero-loss away protection.**
 
-Taskbar-Focus keeps the current session visible, silences notifications while
-you focus, and restores them when it is time for a break.
+Awi Focus Tracker opens directly in **Timer** mode on your taskbar without popup windows, lets you switch to **Focus Session** (Pomodoro + Do Not Disturb) anytime while preserving both states, and automatically saves and pauses your tracked time whenever your laptop sleeps, locks, or restarts.
 
-Windows 10 or 11 · 64-bit · No administrator access required
+Windows 10 or 11 · 64-bit · No administrator access required · [GitHub Repository](https://github.com/awaisqarni2/Awi-Fous-Tracker)
 
 </div>
 
 ## Install
 
-### Scoop
+### Windows Installer (Recommended)
 
-[Scoop](https://scoop.sh) is the recommended installation method:
+Download and run **`AwiFocusTracker-Setup.exe`** (`dist/AwiFocusTracker-Setup.exe`):
 
-```powershell
-scoop bucket add taskbar-focus https://github.com/yoelrosenthal/taskbar-focus
-scoop install taskbar-focus
-```
+- Installs per-user into `%LOCALAPPDATA%\Programs\AwiFocusTracker` (**no administrator rights required**).
+- Optionally enables **Start automatically with Windows**, Start Menu shortcuts, and a Desktop shortcut.
+- Includes a clean uninstaller under **Windows Settings → Apps**.
 
-Update later with `scoop update taskbar-focus`.
+### Portable executable
 
-### Other options
+Download standalone **`taskbar-focus.exe`** (`dist/taskbar-focus.exe`), place it in any folder, and run it.
 
-Download `taskbar-focus.exe` from the
-[latest GitHub release](https://github.com/yoelrosenthal/taskbar-focus/releases/latest),
-or install it from [crates.io](https://crates.io/crates/taskbar-focus):
+### Build from source (Cargo)
 
 ```powershell
-cargo install taskbar-focus
+git clone https://github.com/awaisqarni2/Awi-Fous-Tracker.git
+cd Awi-Fous-Tracker
+cargo install --path .
 ```
-
-The standalone executable does not require an installer. Place it in any folder
-and run it.
 
 ## Quick start
 
-1. Open Taskbar-Focus. It runs in the Windows notification area beside the
-   clock, and shows a compact countdown on the desktop.
-2. Left-click the progress-ring icon (or the countdown) to start a focus
-   session.
-3. Left-click again to pause or resume. Right-click for breaks, presets,
-   settings, and other actions.
+1. Launch **Awi Focus Tracker**. It opens quietly in **Timer** mode as a compact capsule docked inside your Windows taskbar plus a progress ring in the notification area—no popup window interrupts your screen.
+2. **Click the clock** to start, pause, or resume:
+   - **Pure white** numbers mean your Timer or Focus session is actively running.
+   - **Muted grey** numbers with pause bars mean it is paused or idle.
+3. **Click the mode pill** (`Timer` / `Focus`, or `T` / `F` in Small mode) to switch between **Timer** and **Focus Session** anytime. Switching automatically pauses and preserves the previous mode without resetting it until you press **Reset**.
+4. **Right-click** the taskbar bar or tray icon for **Bar size** (`Large` / `Small`), **Fit in taskbar**, **Lock position**, **Taskbar side**, **Reset**, **Stop**, **Presets**, and **Settings...**.
 
-Windows 11 may place new notification-area icons behind the **^** arrow. Open
-the overflow area and drag the Taskbar-Focus icons onto the taskbar if you want
-them to remain visible.
+Windows 11 may place new notification-area icons behind the **^** arrow. Open the overflow area and drag the Awi Focus Tracker icons onto the taskbar if you want them to remain visible.
+
+## Taskbar bar
+
+![Awi Focus Tracker taskbar pill in Large and Small sizes](docs/images/taskbar-pill.png)
+
+The taskbar-docked capsule stays compact, non-activating (clicking it never steals focus from your active app), and customizable:
+
+- **Bar size:** Choose **Large (default, 178px)** for full labels (`Timer`, `Focus`, `Break`) or **Small (compact, 122px)** (`T`, `F`, `B`) when taskbar space is tight.
+- **Fit in taskbar:** Automatically matches your taskbar height and keeps the capsule vertically centered inside it on the **Left** or **Right (near clock)** side.
+- **Lock / pin position:** Pins the capsule in place so clicks only toggle, switch mode, or reset without accidentally dragging or resizing it.
+- **Inline controls:** Single-click the clock to Start/Pause/Resume, single-click the mode pill to switch Timer/Focus while preserving both, and click **Reset** (`↺`) when active to reset the current mode.
+
+Turn the bar on or off anytime from the tray menu (**Hide taskbar bar** / **Show taskbar bar**) or in **Settings → Taskbar bar**.
 
 ## Tray status
 
-The notification-area icons show the current state without opening a window.
+The notification-area icons show the current state at a glance:
 
-![Windows notification area with the Taskbar-Focus progress ring and muted-notifications icon](docs/images/tray-icons.png)
+![Windows notification area with the Awi Focus Tracker progress ring and muted-notifications icon](docs/images/tray-icons.png)
 
-- The **progress ring** is red during focus, green during a break, grey while
-  idle, and faded while paused.
-- The **crossed-out bell** appears while notifications are muted. It can be
-  hidden independently in Settings.
+- The **progress ring** is taskbar-ink (white/dark) during a stopwatch Timer, coral-red during focus, green during a break, grey while idle, and faded while paused.
+- The **crossed-out bell** appears while notifications are muted. It can be hidden independently in Settings.
 
-The same muted-notifications indicator can also appear beside the countdown in
-the timer window.
+## Timer, Focus sessions, and zero-loss protection
 
-## Timer window
+Awi Focus Tracker gives you two independent modes in one lightweight app:
 
-A compact countdown is shown by default. Move it, resize it, and park it over
-the taskbar or anywhere else on the desktop. Clicking it starts, pauses, or
-resumes the timer.
+1. **Timer (Stopwatch — Default):** Counts up live from `00:00` without muting notifications—ideal for tracking daily work, coding, or meetings.
+2. **Focus Session (Pomodoro + Do Not Disturb):** Runs focus intervals followed by short and long breaks, optionally muting Windows notifications while you focus.
 
-![Taskbar-Focus timer window showing a focus countdown](docs/images/timer-window.png)
+Your tracked work is protected automatically:
 
-Turn it off in **Settings → Timer window**, or choose **Hide timer window** from
-the tray menu. Taskbar-Focus remembers its size and position. Use **Reset window
-size** to return to the default layout.
+- **Pause-and-preserve on mode switch:** Switching from Timer to Focus (or back) pauses your current session and remembers its exact time until you return or press **Reset**.
+- **Periodic atomic auto-save:** Running Timer and Focus progress is saved atomically every 5 seconds to `session.toml` (as well as immediately on every pause, mode switch, sleep, lock, and shutdown), so even sudden power loss preserves your tracked time.
+- **Auto-pause when away:** When your laptop sleeps, locks (`Win+L`), starts a screensaver, or shuts down/restarts, any running Timer or Focus session pauses automatically without losing time.
+- **Auto-start & paused restore:** With **Start automatically with Windows** and **Restore paused sessions on restart** enabled (on by default), Awi Focus Tracker relaunches after a reboot with your saved Timer and Focus progress waiting in a **paused** state until you resume or reset.
 
 ## Settings
 
-Double-click the tray icon, or right-click it and choose **Settings...**. Search
-from the top of the window, or open a page:
+Double-click the tray icon, or right-click the taskbar bar or tray icon and choose **Settings...**. Search from the top of the window, or open any page:
 
 | Page | What it covers |
 | --- | --- |
-| Timer | Preset lengths for focus, short break, and long break |
-| Sequence | Automatic cycles, strict focus, sleep, and restart |
+| Timer | Startup default mode (`Timer` / `Focus`), presets, and interval lengths |
+| Sequence | Pomodoro cycles, strict focus, auto-pause on away, startup, and restart restore |
 | Notifications | Tray toasts, a centre overlay, and a screen flash |
-| Do Not Disturb | Muting during focus, and optionally through short breaks |
+| Do Not Disturb | Muting during focus, optionally through short breaks, and muted indicators |
 | Sounds | Mute, plus which events play the Windows Asterisk cue |
-| Timer window | Compact countdown visibility and always-on-top |
-| Hotkeys | Global shortcuts |
+| Taskbar bar | Visibility, always-on-top, Large/Small size, fit in taskbar, lock position, and dock side |
+| Hotkeys | Global shortcuts for Toggle, Skip, Reset, and Switch Mode |
 
-![Taskbar-Focus Settings window on the Timer page](docs/images/settings-window.png)
+![Awi Focus Tracker Settings window on the Timer page](docs/images/settings-window.png)
 
-Changes apply when you select **Save**. **Save as new preset** keeps the current
-timer lengths as a separate preset. **Restore defaults** loads the built-in
-values without overwriting your file until you save.
-
-An update leaves an existing `config.toml` alone. Use **Restore defaults** if
-you want the current factory settings.
-
-## Focus sessions and breaks
-
-New installs run a looping Pomodoro sequence:
-
-1. Complete a focus session.
-2. Start a short break automatically.
-3. Start the next focus session when the break ends.
-4. After enough focuses, take a long break, then start another cycle.
-
-**Settings → Sequence** can turn the automatic chain off, skip auto-starting a
-break or the next focus, or stop after a long break instead of starting another
-cycle. Strict focus asks for confirmation before Stop or Skip can abandon a
-running focus session. A running timer can count sleep, ignore it, or pause
-when the machine wakes.
+Changes apply when you select **Save**. **Save as new preset** keeps the current timer lengths as a separate preset. **Restore defaults** loads the built-in values without overwriting your file until you save.
 
 ## When a session ends
 
 Each completed focus or break can use any combination of:
 
 - a **tray toast** in the notification area
-- a **centre overlay** on the active monitor, with an optional wait-for-dismiss
-  that pauses the timer until you continue
+- a **centre overlay** on the active monitor, with an optional wait-for-dismiss that pauses the timer until you continue
 - a **screen flash** that pulses on every connected monitor
 
-Overlay and flash stay visible while Do Not Disturb is on. Toasts wait until
-muting lifts, so Windows can actually show them.
+Overlay and flash stay visible while Do Not Disturb is on. Toasts wait until muting lifts, so Windows can actually show them.
 
-Sounds are separate: the Windows Asterisk cue from your sound scheme, with a
-master mute and a switch per event.
+Sounds are separate: the Windows Asterisk cue from your sound scheme, with a master mute and a switch per event.
 
 ## Do Not Disturb
 
-When focus begins, Taskbar-Focus enables the same **Do not disturb** mode used
-by Windows. When a break begins, it restores notifications. You can keep muting
-through short breaks and only unmute on a long break. Windows priority apps and
-contacts continue to follow your existing priority settings.
+When a Focus session begins, Awi Focus Tracker enables the same **Do not disturb** mode used by Windows. When a break begins, it restores notifications. You can keep muting through short breaks and only unmute on a long break. Windows priority apps and contacts continue to follow your existing priority settings. **Timer** mode never mutes notifications.
 
 ## Presets
 
-Taskbar-Focus includes three presets:
+Awi Focus Tracker includes three built-in Focus presets:
 
 | Preset | Focus | Short break | Long break |
 | --- | ---: | ---: | ---: |
@@ -156,65 +132,58 @@ Taskbar-Focus includes three presets:
 | Deep Work 90/15 | 90 minutes | 15 minutes | 30 minutes |
 | Short 15/3 | 15 minutes | 3 minutes | 10 minutes |
 
-Presets can be edited, duplicated, and selected directly from the tray menu.
+Presets can be edited, duplicated, and selected directly from the context menu.
 
 ## Controls and shortcuts
 
 | Action | Mouse | Default shortcut |
 | --- | --- | --- |
-| Start, pause, or resume | Left-click the tray icon or timer window | <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>F</kbd> |
-| Skip to the next interval | Tray menu → **Skip to next** | <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>B</kbd> |
+| Start, pause, or resume | Left-click the clock or tray icon | <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>F</kbd> |
+| Skip to the next interval | Menu → **Skip to next** | <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>B</kbd> |
+| Reset current Timer or Focus | Click **Reset** (`↺`) on the bar | <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>R</kbd> |
+| Switch Timer / Focus mode | Click the mode pill (`Timer` / `Focus`) | <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>M</kbd> |
 | Open Settings | Double-click the tray icon | — |
-| Open all actions | Right-click the tray icon or timer window | — |
+| Open all actions | Right-click the taskbar bar or tray icon | — |
 
-Global shortcuts work from any application and can be changed or disabled in
-Settings.
+Global shortcuts work from any application and can be changed or disabled in Settings.
 
 ## Command-line control
 
-Commands are forwarded to the running application, so scripts and shortcuts do
-not create a second timer.
+Commands are forwarded to the running application, so scripts and shortcuts do not create a second instance:
 
 ```powershell
+taskbar-focus --timer
 taskbar-focus --start
 taskbar-focus --break
+taskbar-focus --mode timer
+taskbar-focus --mode focus
 taskbar-focus --toggle
+taskbar-focus --reset
 taskbar-focus --skip
 taskbar-focus --stop
 taskbar-focus --preset "Deep Work 90/15"
 taskbar-focus --quit
 ```
 
-Run `taskbar-focus --help` for the complete command list.
+Run `taskbar-focus --help` for the complete command list, or `taskbar-focus --explain` for a read-only audit of system paths touched.
 
 ## Privacy and local data
 
-Taskbar-Focus does not require an account, collect telemetry, or make network
-connections. It never requires administrator rights.
+Awi Focus Tracker does not require an account, collect telemetry, or make network connections. It never requires administrator rights.
 
 Local files are stored in `%APPDATA%\taskbar-focus`:
 
 - `config.toml` contains settings and presets in plain text.
+- `session.toml` stores active and paused Timer/Focus snapshots across restarts.
 - `activity.log` records application activity locally.
+
+When **Start automatically with Windows** is enabled, it writes a single per-user `TaskbarFocus` entry under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`.
 
 ## Uninstall
 
-With Scoop:
+- **If installed via `AwiFocusTracker-Setup.exe`:** Uninstall from **Windows Settings → Apps → Awi Focus Tracker** (automatically stops the app and removes shortcuts and the startup entry).
+- **If using the portable `.exe`:** Delete `taskbar-focus.exe` (and optionally `%APPDATA%\taskbar-focus`). Do Not Disturb is restored when the application exits.
 
-```powershell
-scoop uninstall taskbar-focus
-```
+## Author & License
 
-With Cargo:
-
-```powershell
-cargo uninstall taskbar-focus
-```
-
-If you downloaded the executable, delete it. Settings remain in
-`%APPDATA%\taskbar-focus` until that folder is removed. Do Not Disturb is
-restored when the application exits.
-
-## License
-
-[MIT](LICENSE)
+Created by **Awais Qarni (awi)** · [MIT License](LICENSE)

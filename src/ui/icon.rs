@@ -87,6 +87,20 @@ impl Visual {
                 idle: false,
                 alpha: 0.45,
             },
+            State::StopwatchRunning { .. } => Visual {
+                rgb: taskbar_ink(),
+                progress: quantise(state.progress()),
+                paused: false,
+                idle: false,
+                alpha: 1.0,
+            },
+            State::StopwatchPaused { .. } => Visual {
+                rgb: taskbar_ink(),
+                progress: quantise(state.progress()),
+                paused: true,
+                idle: false,
+                alpha: 0.45,
+            },
         }
     }
 }

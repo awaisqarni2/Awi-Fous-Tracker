@@ -13,6 +13,30 @@
 
 use std::time::Duration;
 
+/// Top-level operating mode for the taskbar widget.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Mode {
+    #[default]
+    Focus,
+    Timer,
+}
+
+impl Mode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Mode::Focus => "Focus",
+            Mode::Timer => "Timer",
+        }
+    }
+
+    pub fn toggled(self) -> Self {
+        match self {
+            Mode::Focus => Mode::Timer,
+            Mode::Timer => Mode::Focus,
+        }
+    }
+}
+
 /// Which kind of interval is running.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Phase {
@@ -49,21 +73,40 @@ pub enum State {
         total: Duration,
         remaining: Duration,
     },
+    StopwatchRunning {
+        elapsed: Duration,
+    },
+    StopwatchPaused {
+        elapsed: Duration,
+    },
 }
 
 impl State {
     pub fn phase(&self) -> Option<Phase> {
         match self {
-            State::Idle => None,
             State::Running { phase, .. } | State::Paused { phase, .. } => Some(*phase),
+            State::Idle | State::StopwatchRunning { .. } | State::StopwatchPaused { .. } => None,
         }
     }
 
     pub fn remaining(&self) -> Option<Duration> {
         match self {
-            State::Idle => None,
             State::Running { remaining, .. } | State::Paused { remaining, .. } => Some(*remaining),
+            State::Idle | State::StopwatchRunning { .. } | State::StopwatchPaused { .. } => None,
         }
+    }
+
+    pub fn elapsed(&self) -> Option<Duration> {
+        match self {
+            State::StopwatchRunning { elapsed } | State::StopwatchPaused { elapsed } => {
+                Some(*elapsed)
+            }
+            State::Idle | State::Running { .. } | State::Paused { .. } => None,
+        }
+    }
+
+    pub fn display_duration(&self) -> Option<Duration> {
+        self.remaining().or_else(|| self.elapsed())
     }
 
     /// Fraction of the interval already elapsed, in `0.0..=1.0`.
@@ -83,11 +126,29 @@ impl State {
                 }
                 (1.0 - remaining.as_secs_f32() / t).clamp(0.0, 1.0)
             }
+            State::StopwatchRunning { elapsed } | State::StopwatchPaused { elapsed } => {
+                ((elapsed.as_secs_f32() % 60.0) / 60.0).clamp(0.0, 1.0)
+            }
         }
     }
 
     pub fn is_running(&self) -> bool {
-        matches!(self, State::Running { .. })
+        matches!(self, State::Running { .. } | State::StopwatchRunning { .. })
+    }
+
+    pub fn is_paused(&self) -> bool {
+        matches!(self, State::Paused { .. } | State::StopwatchPaused { .. })
+    }
+
+    pub fn is_active(&self) -> bool {
+        !matches!(self, State::Idle)
+    }
+
+    pub fn is_stopwatch(&self) -> bool {
+        matches!(
+            self,
+            State::StopwatchRunning { .. } | State::StopwatchPaused { .. }
+        )
     }
 }
 
@@ -125,11 +186,17 @@ impl Plan {
 pub enum Cmd {
     /// Start a specific phase, replacing whatever is running.
     Start(Phase),
-    /// Left-click / hotkey behaviour: idle -> start focus, running -> pause,
-    /// paused -> resume.
+    /// Start the count-up stopwatch timer from zero.
+    StartTimer,
+    /// Switch between Focus and Timer modes, pausing and preserving the active state.
+    SetMode(Mode),
+    /// Left-click / hotkey behaviour: idle -> start active mode, running ->
+    /// pause, paused -> resume.
     Toggle,
     Pause,
     Resume,
+    /// Reset the current interval or stopwatch back to its starting point.
+    Reset,
     /// Abandon the current interval and go idle.
     Stop,
     /// End the current interval early and move to whatever comes next.
@@ -151,12 +218,29 @@ pub enum Effect {
     Resumed(Phase),
     /// Emitted when the machine settles in `Idle` after an interval finished.
     WentIdle,
+    TimerStarted,
+    TimerPaused,
+    TimerResumed,
+    TimerReset,
+    TimerStopped,
+    ModeChanged(Mode),
+}
+
+/// Focus or break interval preserved while the user is in Timer mode.
+#[derive(Clone, PartialEq, Debug)]
+pub struct FocusSnapshot {
+    pub phase: Phase,
+    pub total: Duration,
+    pub remaining: Duration,
 }
 
 /// The timer itself.
 #[derive(Clone, Debug)]
 pub struct Timer {
+    mode: Mode,
     state: State,
+    saved_focus: Option<FocusSnapshot>,
+    saved_stopwatch: Option<Duration>,
     /// Completed focus sessions since the last long break; drives the cadence.
     completed_focus: u32,
 }
@@ -169,25 +253,52 @@ impl Default for Timer {
 
 impl Timer {
     pub fn new() -> Self {
+        Self::with_mode(Mode::Focus)
+    }
+
+    pub fn with_mode(mode: Mode) -> Self {
         Timer {
+            mode,
             state: State::Idle,
+            saved_focus: None,
+            saved_stopwatch: None,
             completed_focus: 0,
         }
+    }
+
+    pub fn mode(&self) -> Mode {
+        self.mode
     }
 
     pub fn state(&self) -> &State {
         &self.state
     }
 
+    pub fn saved_focus(&self) -> Option<&FocusSnapshot> {
+        self.saved_focus.as_ref()
+    }
+
+    pub fn saved_stopwatch(&self) -> Option<Duration> {
+        self.saved_stopwatch
+    }
+
     pub fn completed_focus(&self) -> u32 {
         self.completed_focus
     }
 
-    /// Restore a previously persisted state (used when the app restarts
-    /// mid-session). Kept separate from `new` so the normal path stays obvious.
-    pub fn restore(state: State, completed_focus: u32) -> Self {
+    /// Restore a previously persisted state along with any background-mode snapshot.
+    pub fn restore_full(
+        mode: Mode,
+        state: State,
+        saved_focus: Option<FocusSnapshot>,
+        saved_stopwatch: Option<Duration>,
+        completed_focus: u32,
+    ) -> Self {
         Timer {
+            mode,
             state,
+            saved_focus,
+            saved_stopwatch,
             completed_focus,
         }
     }
@@ -217,17 +328,149 @@ impl Timer {
         let mut out = Vec::new();
         match cmd {
             Cmd::Start(phase) => {
-                if let Some(cur) = self.state.phase() {
-                    out.push(Effect::Ended {
-                        phase: cur,
-                        completed: false,
-                    });
+                match self.state.clone() {
+                    State::StopwatchRunning { elapsed } => {
+                        self.saved_stopwatch = (!elapsed.is_zero()).then_some(elapsed);
+                        out.push(Effect::TimerPaused);
+                    }
+                    State::StopwatchPaused { elapsed } => {
+                        self.saved_stopwatch = (!elapsed.is_zero()).then_some(elapsed);
+                    }
+                    State::Running { phase: cur, .. } | State::Paused { phase: cur, .. } => {
+                        out.push(Effect::Ended {
+                            phase: cur,
+                            completed: false,
+                        });
+                    }
+                    State::Idle => {}
                 }
+                self.mode = Mode::Focus;
+                self.saved_focus = None;
                 self.begin(phase, plan, &mut out);
             }
 
+            Cmd::StartTimer => {
+                match self.state.clone() {
+                    State::Running {
+                        phase,
+                        total,
+                        remaining,
+                    } => {
+                        self.saved_focus = Some(FocusSnapshot {
+                            phase,
+                            total,
+                            remaining,
+                        });
+                        out.push(Effect::Paused(phase));
+                    }
+                    State::Paused {
+                        phase,
+                        total,
+                        remaining,
+                    } => {
+                        self.saved_focus = Some(FocusSnapshot {
+                            phase,
+                            total,
+                            remaining,
+                        });
+                    }
+                    State::StopwatchRunning { .. } | State::StopwatchPaused { .. } => {
+                        out.push(Effect::TimerStopped);
+                    }
+                    State::Idle => {}
+                }
+                self.mode = Mode::Timer;
+                self.saved_stopwatch = None;
+                self.state = State::StopwatchRunning {
+                    elapsed: Duration::ZERO,
+                };
+                out.push(Effect::TimerStarted);
+            }
+
+            Cmd::SetMode(mode) => {
+                if self.mode == mode {
+                    return out;
+                }
+                match (self.mode, mode) {
+                    (Mode::Focus, Mode::Timer) => {
+                        match self.state.clone() {
+                            State::Running {
+                                phase,
+                                total,
+                                remaining,
+                            } => {
+                                self.saved_focus = Some(FocusSnapshot {
+                                    phase,
+                                    total,
+                                    remaining,
+                                });
+                                out.push(Effect::Paused(phase));
+                            }
+                            State::Paused {
+                                phase,
+                                total,
+                                remaining,
+                            } => {
+                                self.saved_focus = Some(FocusSnapshot {
+                                    phase,
+                                    total,
+                                    remaining,
+                                });
+                            }
+                            State::Idle
+                            | State::StopwatchRunning { .. }
+                            | State::StopwatchPaused { .. } => {
+                                self.saved_focus = None;
+                            }
+                        }
+                        self.mode = Mode::Timer;
+                        self.state = match self.saved_stopwatch.take() {
+                            Some(elapsed) if !elapsed.is_zero() => {
+                                State::StopwatchPaused { elapsed }
+                            }
+                            _ => State::Idle,
+                        };
+                        out.push(Effect::ModeChanged(Mode::Timer));
+                    }
+                    (Mode::Timer, Mode::Focus) => {
+                        match self.state.clone() {
+                            State::StopwatchRunning { elapsed } => {
+                                self.saved_stopwatch = (!elapsed.is_zero()).then_some(elapsed);
+                                out.push(Effect::TimerPaused);
+                            }
+                            State::StopwatchPaused { elapsed } => {
+                                self.saved_stopwatch = (!elapsed.is_zero()).then_some(elapsed);
+                            }
+                            State::Idle | State::Running { .. } | State::Paused { .. } => {
+                                self.saved_stopwatch = None;
+                            }
+                        }
+                        self.mode = Mode::Focus;
+                        self.state = match self.saved_focus.take() {
+                            Some(s) => State::Paused {
+                                phase: s.phase,
+                                total: s.total,
+                                remaining: s.remaining,
+                            },
+                            None => State::Idle,
+                        };
+                        out.push(Effect::ModeChanged(Mode::Focus));
+                    }
+                    _ => {}
+                }
+            }
+
             Cmd::Toggle => match self.state.clone() {
-                State::Idle => self.begin(Phase::Focus, plan, &mut out),
+                State::Idle => {
+                    if self.mode == Mode::Timer {
+                        self.state = State::StopwatchRunning {
+                            elapsed: Duration::ZERO,
+                        };
+                        out.push(Effect::TimerStarted);
+                    } else {
+                        self.begin(Phase::Focus, plan, &mut out);
+                    }
+                }
                 State::Running {
                     phase,
                     total,
@@ -252,15 +495,22 @@ impl Timer {
                     };
                     out.push(Effect::Resumed(phase));
                 }
+                State::StopwatchRunning { elapsed } => {
+                    self.state = State::StopwatchPaused { elapsed };
+                    out.push(Effect::TimerPaused);
+                }
+                State::StopwatchPaused { elapsed } => {
+                    self.state = State::StopwatchRunning { elapsed };
+                    out.push(Effect::TimerResumed);
+                }
             },
 
-            Cmd::Pause => {
-                if let State::Running {
+            Cmd::Pause => match self.state.clone() {
+                State::Running {
                     phase,
                     total,
                     remaining,
-                } = self.state.clone()
-                {
+                } => {
                     self.state = State::Paused {
                         phase,
                         total,
@@ -268,15 +518,19 @@ impl Timer {
                     };
                     out.push(Effect::Paused(phase));
                 }
-            }
+                State::StopwatchRunning { elapsed } => {
+                    self.state = State::StopwatchPaused { elapsed };
+                    out.push(Effect::TimerPaused);
+                }
+                _ => {}
+            },
 
-            Cmd::Resume => {
-                if let State::Paused {
+            Cmd::Resume => match self.state.clone() {
+                State::Paused {
                     phase,
                     total,
                     remaining,
-                } = self.state.clone()
-                {
+                } => {
                     self.state = State::Running {
                         phase,
                         total,
@@ -284,7 +538,38 @@ impl Timer {
                     };
                     out.push(Effect::Resumed(phase));
                 }
-            }
+                State::StopwatchPaused { elapsed } => {
+                    self.state = State::StopwatchRunning { elapsed };
+                    out.push(Effect::TimerResumed);
+                }
+                _ => {}
+            },
+
+            Cmd::Reset => match self.state.clone() {
+                State::Running { phase, total, .. } => {
+                    self.state = State::Running {
+                        phase,
+                        total,
+                        remaining: total,
+                    };
+                    out.push(Effect::Started(phase));
+                }
+                State::Paused { .. } => {
+                    self.state = State::Idle;
+                    out.push(Effect::TimerReset);
+                }
+                State::StopwatchRunning { .. } => {
+                    self.state = State::StopwatchRunning {
+                        elapsed: Duration::ZERO,
+                    };
+                    out.push(Effect::TimerReset);
+                }
+                State::StopwatchPaused { .. } => {
+                    self.state = State::Idle;
+                    out.push(Effect::TimerReset);
+                }
+                State::Idle => {}
+            },
 
             Cmd::Stop => {
                 if let Some(phase) = self.state.phase() {
@@ -294,6 +579,9 @@ impl Timer {
                         completed: false,
                     });
                     out.push(Effect::WentIdle);
+                } else if self.state.is_stopwatch() {
+                    self.state = State::Idle;
+                    out.push(Effect::TimerStopped);
                 }
             }
 
@@ -321,13 +609,12 @@ impl Timer {
                 }
             }
 
-            Cmd::Tick(dt) => {
-                if let State::Running {
+            Cmd::Tick(dt) => match self.state.clone() {
+                State::Running {
                     phase,
                     total,
                     remaining,
-                } = self.state.clone()
-                {
+                } => {
                     let left = remaining.saturating_sub(dt);
                     if !left.is_zero() {
                         self.state = State::Running {
@@ -353,7 +640,13 @@ impl Timer {
                         }
                     }
                 }
-            }
+                State::StopwatchRunning { elapsed } => {
+                    self.state = State::StopwatchRunning {
+                        elapsed: elapsed.saturating_add(dt),
+                    };
+                }
+                _ => {}
+            },
         }
         out
     }
@@ -498,5 +791,81 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[test]
+    fn stopwatch_counts_up_pauses_resumes_resets_and_stops() {
+        let p = plan();
+        let mut t = Timer::new();
+        assert_eq!(t.update(Cmd::StartTimer, &p), vec![Effect::TimerStarted]);
+        assert_eq!(t.mode(), Mode::Timer);
+        assert!(t.state().is_running());
+
+        t.update(Cmd::Tick(Duration::from_secs(12)), &p);
+        assert_eq!(t.state().elapsed(), Some(Duration::from_secs(12)));
+
+        assert_eq!(t.update(Cmd::Toggle, &p), vec![Effect::TimerPaused]);
+        assert!(t.state().is_paused());
+        t.update(Cmd::Tick(Duration::from_secs(30)), &p);
+        assert_eq!(t.state().elapsed(), Some(Duration::from_secs(12)));
+
+        assert_eq!(t.update(Cmd::Toggle, &p), vec![Effect::TimerResumed]);
+        t.update(Cmd::Tick(Duration::from_secs(5)), &p);
+        assert_eq!(t.state().elapsed(), Some(Duration::from_secs(17)));
+
+        assert_eq!(t.update(Cmd::Reset, &p), vec![Effect::TimerReset]);
+        assert!(t.state().is_running());
+        assert_eq!(t.state().elapsed(), Some(Duration::ZERO));
+
+        t.update(Cmd::Pause, &p);
+        assert_eq!(t.update(Cmd::Reset, &p), vec![Effect::TimerReset]);
+        assert_eq!(*t.state(), State::Idle);
+
+        t.update(Cmd::StartTimer, &p);
+        assert_eq!(t.update(Cmd::Stop, &p), vec![Effect::TimerStopped]);
+        assert_eq!(*t.state(), State::Idle);
+    }
+
+    #[test]
+    fn switching_modes_pauses_and_preserves_both_focus_and_timer() {
+        let p = plan();
+        let mut t = Timer::new();
+        t.update(Cmd::Start(Phase::Focus), &p);
+        t.update(Cmd::Tick(Duration::from_secs(10)), &p);
+        assert_eq!(t.state().remaining(), Some(Duration::from_secs(50)));
+
+        let fx = t.update(Cmd::SetMode(Mode::Timer), &p);
+        assert_eq!(fx, vec![Effect::Paused(Phase::Focus), Effect::ModeChanged(Mode::Timer)]);
+        assert_eq!(t.mode(), Mode::Timer);
+        assert_eq!(*t.state(), State::Idle);
+
+        t.update(Cmd::Toggle, &p);
+        t.update(Cmd::Tick(Duration::from_secs(15)), &p);
+        assert_eq!(t.state().elapsed(), Some(Duration::from_secs(15)));
+
+        let fx = t.update(Cmd::SetMode(Mode::Focus), &p);
+        assert_eq!(fx, vec![Effect::TimerPaused, Effect::ModeChanged(Mode::Focus)]);
+        assert_eq!(t.mode(), Mode::Focus);
+        assert!(t.state().is_paused());
+        assert_eq!(t.state().remaining(), Some(Duration::from_secs(50)));
+
+        t.update(Cmd::SetMode(Mode::Timer), &p);
+        assert!(t.state().is_paused());
+        assert_eq!(t.state().elapsed(), Some(Duration::from_secs(15)));
+
+        t.update(Cmd::Reset, &p);
+        assert_eq!(*t.state(), State::Idle);
+        t.update(Cmd::SetMode(Mode::Focus), &p);
+        assert_eq!(t.state().remaining(), Some(Duration::from_secs(50)));
+    }
+
+    #[test]
+    fn toggle_from_idle_respects_active_mode() {
+        let p = plan();
+        let mut t = Timer::new();
+        assert_eq!(t.update(Cmd::Toggle, &p), vec![Effect::Started(Phase::Focus)]);
+        t.update(Cmd::SetMode(Mode::Timer), &p);
+        assert_eq!(t.update(Cmd::Toggle, &p), vec![Effect::TimerStarted]);
+        assert!(t.state().is_stopwatch());
     }
 }

@@ -1,100 +1,284 @@
-//! The compact timer window.
+//! The compact taskbar-docked capsule widget.
 //!
-//! A small, resizable, optionally always-on-top readout of the countdown. It is
-//! the dependable alternative to the taskbar-title trick: a real window, so it
-//! shows what it is told to show, and it can be shrunk to roughly the height of
-//! a taskbar button if all you want is the number.
-//!
-//! Everything is drawn by hand into an off-screen bitmap and blitted in one go.
-//! Painting directly to the window would flicker badly on a surface that
-//! repaints twice a second.
+//! A small, resizable, non-activating always-on-top capsule designed to fit
+//! directly into the Windows taskbar without stealing focus or popping up
+//! separate windows. Supports Large and Small sizes, taskbar fitting, position
+//! locking, Focus sessions, and a live Stopwatch Timer.
 
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, SIZE, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
 };
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::Controls::WM_MOUSELEAVE;
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    ReleaseCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use crate::timer::{Phase, State};
+use crate::config::{Display, PillSize, TaskbarDock};
+use crate::timer::{Mode, Phase, State};
 use crate::ui::app::App;
 use crate::ui::wide;
 
 const CLASS: &str = "TaskbarFocusMini";
 
-/// Small enough to sit beside taskbar buttons, large enough to stay readable.
-/// There is no caption bar, so the whole height is usable.
 const MIN_W: i32 = 96;
-const MIN_H: i32 = 34;
-
-/// Default size: a strip that sits comfortably alongside taskbar buttons.
-///
-/// Deliberately below [`LABEL_MIN_H`], so out of the box it uses the
-/// side-by-side layout - phase on the left, clock on the right - which is what
-/// reads best at this height. Whatever the user resizes it to is remembered.
-const DEFAULT_W: i32 = 210;
-const DEFAULT_H: i32 = 44;
-
-/// Below this height the phase label is dropped so the countdown gets the
-/// entire window.
+const MIN_H: i32 = 28;
+const LARGE_W: i32 = 178;
+const SMALL_W: i32 = 122;
 const LABEL_MIN_H: i32 = 58;
-
-/// How far the pointer may travel before a press counts as a drag rather than
-/// a click.
 const DRAG_SLOP: i32 = 4;
-
-/// Width of the invisible band along each edge that resizes the window.
 const RESIZE_MARGIN: i32 = 6;
 
-const BG: u32 = 0x1C1A18;
-const BG_IDLE: u32 = 0x24211F;
-const TEXT: u32 = 0xF2F2F0;
-const TEXT_DIM: u32 = 0x9A9490;
-const TRACK: u32 = 0x38332F;
-const BORDER: u32 = 0x4A4440;
-
-fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
+const fn rgb(r: u8, g: u8, b: u8) -> COLORREF {
     COLORREF((b as u32) << 16 | (g as u32) << 8 | r as u32)
 }
 
-fn phase_accent(p: Phase) -> COLORREF {
-    match p {
-        Phase::Focus => rgb(0xE8, 0x56, 0x3F),
-        Phase::ShortBreak | Phase::LongBreak => rgb(0x35, 0xC4, 0x6A),
+const BG: COLORREF = rgb(0x18, 0x18, 0x1C);
+const BG_IDLE: COLORREF = rgb(0x1E, 0x1E, 0x23);
+const BORDER: COLORREF = rgb(0x34, 0x34, 0x3C);
+const TRACK: COLORREF = rgb(0x2C, 0x2C, 0x34);
+const PILL_BG: COLORREF = rgb(0x26, 0x26, 0x2D);
+const PILL_HOVER: COLORREF = rgb(0x35, 0x35, 0x40);
+const RESET_HOVER: COLORREF = rgb(0x2E, 0x2E, 0x38);
+const TEXT_RUNNING: COLORREF = rgb(0xFF, 0xFF, 0xFF);
+const TEXT_PAUSED: COLORREF = rgb(0x94, 0x94, 0x9C);
+const LABEL_ACTIVE: COLORREF = rgb(0xE8, 0xE8, 0xEE);
+const LABEL_DIM: COLORREF = rgb(0x9A, 0x9A, 0xA4);
+const MUTED_ACCENT: COLORREF = rgb(0x78, 0x78, 0x82);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HitZone {
+    None,
+    ModePill,
+    Clock,
+    ResetBtn,
+}
+
+#[derive(Clone, Copy)]
+struct Zones {
+    pill: Option<RECT>,
+    clock: RECT,
+    reset: Option<RECT>,
+}
+
+fn zones(w: i32, h: i32, active: bool, stacked: bool, small: bool) -> Zones {
+    let bar_h = if stacked {
+        (h / 12).clamp(3, 6)
+    } else if small {
+        2
+    } else {
+        3
+    };
+    let body_h = (h - bar_h).max(16);
+    if stacked {
+        let pad_x = (w / 14).clamp(8, 16);
+        let pill_w = 82.min((w - pad_x * 2).max(0));
+        let pill = if pill_w >= 56 {
+            let left = (w - pill_w) / 2;
+            Some(RECT {
+                left,
+                top: 6,
+                right: left + pill_w,
+                bottom: 26,
+            })
+        } else {
+            None
+        };
+        let reset = if active && w >= 120 {
+            Some(RECT {
+                left: w - pad_x - 24,
+                top: 5,
+                right: w - pad_x,
+                bottom: 27,
+            })
+        } else {
+            None
+        };
+        let clock = RECT {
+            left: pad_x,
+            top: 28,
+            right: w - pad_x,
+            bottom: body_h,
+        };
+        return Zones { pill, clock, reset };
+    }
+
+    let pad_x = if small { 4 } else { 5 };
+    let pill = if small && w >= 104 {
+        let pill_h = (body_h - 6).clamp(18, 24);
+        let top = (body_h - pill_h) / 2;
+        Some(RECT {
+            left: pad_x,
+            top,
+            right: pad_x + 32,
+            bottom: top + pill_h,
+        })
+    } else if !small && w >= 148 {
+        let pill_h = (body_h - 8).clamp(20, 26);
+        let top = (body_h - pill_h) / 2;
+        Some(RECT {
+            left: pad_x,
+            top,
+            right: pad_x + 60,
+            bottom: top + pill_h,
+        })
+    } else {
+        None
+    };
+
+    let reset = if small && active && w >= 114 {
+        let btn_s = (body_h - 8).clamp(16, 18);
+        let top = (body_h - btn_s) / 2;
+        Some(RECT {
+            left: w - pad_x - btn_s,
+            top,
+            right: w - pad_x,
+            bottom: top + btn_s,
+        })
+    } else if !small && active && w >= 162 {
+        let btn_s = (body_h - 10).clamp(18, 22);
+        let top = (body_h - btn_s) / 2;
+        Some(RECT {
+            left: w - pad_x - btn_s,
+            top,
+            right: w - pad_x,
+            bottom: top + btn_s,
+        })
+    } else {
+        None
+    };
+
+    let clock_left = pill.map_or(pad_x, |r| r.right + if small { 4 } else { 5 });
+    let clock_right = reset.map_or(w - pad_x, |r| r.left - 2);
+    let clock = RECT {
+        left: clock_left,
+        top: 0,
+        right: clock_right.max(clock_left + 20),
+        bottom: body_h,
+    };
+    Zones { pill, clock, reset }
+}
+
+fn rect_contains(r: RECT, x: i32, y: i32) -> bool {
+    x >= r.left && x < r.right && y >= r.top && y < r.bottom
+}
+
+fn hit_test(z: Zones, x: i32, y: i32) -> HitZone {
+    if let Some(r) = z.pill {
+        if rect_contains(r, x, y) {
+            return HitZone::ModePill;
+        }
+    }
+    if let Some(r) = z.reset {
+        if rect_contains(r, x, y) {
+            return HitZone::ResetBtn;
+        }
+    }
+    if rect_contains(z.clock, x, y) {
+        return HitZone::Clock;
+    }
+    HitZone::None
+}
+
+fn state_accent(mode: Mode, state: &State) -> COLORREF {
+    match state {
+        State::Idle => MUTED_ACCENT,
+        State::Paused { .. } | State::StopwatchPaused { .. } => MUTED_ACCENT,
+        State::Running { phase, .. } => match phase {
+            Phase::Focus => rgb(0xE8, 0x56, 0x3F),
+            Phase::ShortBreak | Phase::LongBreak => rgb(0x35, 0xC4, 0x6A),
+        },
+        State::StopwatchRunning { .. } => match mode {
+            Mode::Timer | Mode::Focus => TEXT_RUNNING,
+        },
+    }
+}
+
+fn pill_label(mode: Mode, state: &State, small: bool) -> &'static str {
+    if small {
+        return match state.phase() {
+            Some(Phase::Focus) => "F",
+            Some(Phase::ShortBreak | Phase::LongBreak) => "B",
+            None => match mode {
+                Mode::Focus => "F",
+                Mode::Timer => "T",
+            },
+        };
+    }
+    match state.phase() {
+        Some(Phase::Focus) => "Focus",
+        Some(Phase::ShortBreak | Phase::LongBreak) => "Break",
+        None => mode.label(),
     }
 }
 
 struct State_ {
     app: *mut App,
-    /// Cached fonts, rebuilt only when the window shape or the string changes.
     font: HFONT,
     font_small: HFONT,
-    /// `(width, height, label shown, character count)` the fonts were fitted to.
-    fitted_for: (i32, i32, bool, i32),
+    icon_font: HFONT,
+    fitted_for: (i32, i32, bool, bool, i32),
+    hover: HitZone,
+    tracking_leave: bool,
 }
 
-/// Where the window sits the first time it opens: on the taskbar, at its left
-/// end, vertically centred in the strip.
-///
-/// Measured from the live taskbar rather than guessed, so it lands correctly
-/// whatever the taskbar's height, and wherever the taskbar is. `CW_USEDEFAULT`
-/// is no use here - for a popup window it simply means the top-left corner of
-/// the screen, which is where this used to end up.
-unsafe fn default_placement(w: i32, h: i32) -> (i32, i32) {
+fn size_dims(size: PillSize, tb_h: i32) -> (i32, i32) {
+    match size {
+        PillSize::Large => (LARGE_W, (tb_h - 8).clamp(32, 42)),
+        PillSize::Small => (SMALL_W, (tb_h - 12).clamp(28, 34)),
+    }
+}
+
+/// Compute a taskbar-aligned `(x, y, w, h)` for the chosen size and dock side.
+unsafe fn taskbar_fitted_rect(
+    size: PillSize,
+    dock: TaskbarDock,
+    preferred_x: Option<i32>,
+) -> (i32, i32, i32, i32) {
     let tray_class = wide("Shell_TrayWnd");
     if let Ok(taskbar) = FindWindowW(tray_class.as_pcwstr(), PCWSTR::null()) {
         if !taskbar.is_invalid() {
             let mut tb = RECT::default();
             if GetWindowRect(taskbar, &mut tb).is_ok() && tb.right > tb.left {
-                let x = (tb.left + 12).min(tb.right - w);
-                let y = tb.top + ((tb.bottom - tb.top) - h) / 2;
-                return (x, y);
+                let tb_h = tb.bottom - tb.top;
+                let (w, h) = size_dims(size, tb_h);
+                let y = tb.top + (tb_h - h) / 2;
+                let min_x = tb.left + 4;
+                let max_x = (tb.right - w - 4).max(min_x);
+                let x = match preferred_x {
+                    Some(px) => px.clamp(min_x, max_x),
+                    None => match dock {
+                        TaskbarDock::Left => (tb.left + 12).clamp(min_x, max_x),
+                        TaskbarDock::Right => {
+                            let notify_class = wide("TrayNotifyWnd");
+                            if let Ok(notify) = FindWindowExW(
+                                Some(taskbar),
+                                None,
+                                notify_class.as_pcwstr(),
+                                PCWSTR::null(),
+                            ) {
+                                let mut nr = RECT::default();
+                                if !notify.is_invalid() && GetWindowRect(notify, &mut nr).is_ok() {
+                                    (nr.left - w - 10).clamp(min_x, max_x)
+                                } else {
+                                    (tb.right - w - 160).clamp(min_x, max_x)
+                                }
+                            } else {
+                                (tb.right - w - 160).clamp(min_x, max_x)
+                            }
+                        }
+                    },
+                };
+                return (x, y, w, h);
             }
         }
     }
 
+    let (w, h) = size_dims(size, 48);
     let mut work = RECT::default();
     let _ = SystemParametersInfoW(
         SPI_GETWORKAREA,
@@ -103,14 +287,14 @@ unsafe fn default_placement(w: i32, h: i32) -> (i32, i32) {
         SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
     );
     if work.right > work.left {
-        (work.left + 12, (work.bottom - h - 16).max(0))
+        (work.left + 12, (work.bottom - h - 16).max(0), w, h)
     } else {
-        (100, 100)
+        (100, 100, w, h)
     }
 }
 
-/// Create the compact window. Returns `None` if creation fails.
-pub fn open(app: *mut App, geometry: Option<[i32; 4]>, topmost: bool) -> Option<HWND> {
+/// Create the compact taskbar capsule window. Returns `None` if creation fails.
+pub fn open(app: *mut App, display: &Display) -> Option<HWND> {
     unsafe {
         let instance = GetModuleHandleW(None).ok()?;
         let class = wide(CLASS);
@@ -124,18 +308,21 @@ pub fn open(app: *mut App, geometry: Option<[i32; 4]>, topmost: bool) -> Option<
         };
         RegisterClassW(&wc);
 
-        let (x, y, w, h) = match geometry {
-            Some([x, y, w, h]) => (x, y, w.max(MIN_W), h.max(MIN_H)),
-            None => {
-                let (x, y) = default_placement(DEFAULT_W, DEFAULT_H);
-                (x, y, DEFAULT_W, DEFAULT_H)
+        let (x, y, w, h) = if display.fit_to_taskbar {
+            taskbar_fitted_rect(
+                display.pill_size,
+                display.taskbar_dock,
+                display.mini_geometry.map(|g| g[0]),
+            )
+        } else {
+            match display.mini_geometry {
+                Some([gx, gy, gw, gh]) => (gx, gy, gw.max(MIN_W), gh.max(MIN_H)),
+                None => taskbar_fitted_rect(display.pill_size, display.taskbar_dock, None),
             }
         };
 
-        // WS_EX_TOOLWINDOW keeps this floating readout out of the taskbar and
-        // out of Alt+Tab; it is a widget, not a document window.
-        let mut ex = WS_EX_TOOLWINDOW;
-        if topmost {
+        let mut ex = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+        if display.always_on_top {
             ex |= WS_EX_TOPMOST;
         }
         let title = wide("Focus");
@@ -159,12 +346,13 @@ pub fn open(app: *mut App, geometry: Option<[i32; 4]>, topmost: bool) -> Option<
             app,
             font: HFONT::default(),
             font_small: HFONT::default(),
-            fitted_for: (0, 0, false, 0),
+            icon_font: HFONT::default(),
+            fitted_for: (0, 0, false, false, 0),
+            hover: HitZone::None,
+            tracking_leave: false,
         });
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(st) as isize);
 
-        // Rounded corners to match Windows 11. Ignored on Windows 10, which
-        // simply keeps square corners.
         let pref = DWMWCP_ROUND;
         let _ = DwmSetWindowAttribute(
             hwnd,
@@ -197,13 +385,61 @@ pub fn set_topmost(hwnd: HWND, topmost: bool) {
     }
 }
 
-/// Ask the window to repaint; called on every tick.
-///
-/// When `topmost` is set this also re-asserts the position in the z-order. The
-/// Windows taskbar is itself a top-most window, so clicking it raises it above
-/// anything else in that band and the compact window vanishes behind it.
-/// Re-applying `HWND_TOPMOST` puts it back; `SWP_NOACTIVATE` means focus is
-/// never stolen from whatever the user is actually working in.
+/// Apply size, fit-to-taskbar, and z-order settings to an existing capsule.
+pub fn sync_layout(hwnd: HWND, display: &Display) {
+    set_topmost(hwnd, display.always_on_top);
+    unsafe {
+        let (x, y, w, h) = if display.fit_to_taskbar {
+            let cur_x = geometry(hwnd)
+                .map(|g| g[0])
+                .or_else(|| display.mini_geometry.map(|g| g[0]));
+            taskbar_fitted_rect(display.pill_size, display.taskbar_dock, cur_x)
+        } else {
+            let cur = geometry(hwnd);
+            let (_, target_h) = size_dims(display.pill_size, 48);
+            let target_w = match display.pill_size {
+                PillSize::Large => LARGE_W,
+                PillSize::Small => SMALL_W,
+            };
+            match cur {
+                Some([cx, cy, _, _]) => (cx, cy, target_w, target_h),
+                None => taskbar_fitted_rect(display.pill_size, display.taskbar_dock, None),
+            }
+        };
+        let after = if display.always_on_top {
+            HWND_TOPMOST
+        } else {
+            HWND_NOTOPMOST
+        };
+        let _ = SetWindowPos(
+            hwnd,
+            Some(after),
+            x,
+            y,
+            w,
+            h,
+            SWP_NOACTIVATE,
+        );
+        let _ = InvalidateRect(Some(hwnd), None, false);
+    }
+}
+
+/// Snap the capsule cleanly to the configured taskbar dock side and size.
+pub fn snap_to_dock(hwnd: HWND, display: &Display) {
+    set_topmost(hwnd, display.always_on_top);
+    unsafe {
+        let (x, y, w, h) = taskbar_fitted_rect(display.pill_size, display.taskbar_dock, None);
+        let after = if display.always_on_top {
+            HWND_TOPMOST
+        } else {
+            HWND_NOTOPMOST
+        };
+        let _ = SetWindowPos(hwnd, Some(after), x, y, w, h, SWP_NOACTIVATE);
+        let _ = InvalidateRect(Some(hwnd), None, false);
+    }
+}
+
+/// Ask the window to repaint and keep it above the taskbar without stealing focus.
 pub fn refresh(hwnd: HWND, topmost: bool) {
     unsafe {
         if topmost {
@@ -230,8 +466,8 @@ pub fn geometry(hwnd: HWND) -> Option<[i32; 4]> {
     }
 }
 
-unsafe fn make_font(height: i32, weight: i32) -> HFONT {
-    let face = wide("Segoe UI");
+unsafe fn make_font_face(face_name: &str, height: i32, weight: i32) -> HFONT {
+    let face = wide(face_name);
     let mut lf = LOGFONTW {
         lfHeight: -height,
         lfWeight: weight,
@@ -245,12 +481,29 @@ unsafe fn make_font(height: i32, weight: i32) -> HFONT {
     CreateFontIndirectW(&lf)
 }
 
-/// Largest font that renders `text` within both `max_h` and `max_w`.
-///
-/// Sizing on height alone was the original bug: a tall narrow window produced a
-/// number too wide for the window and the last digit was clipped. Text width
-/// scales almost linearly with font height, so one measure-and-correct pass
-/// lands within a pixel or two; a second pass covers rounding.
+unsafe fn make_font(height: i32, weight: i32) -> HFONT {
+    make_font_face("Segoe UI", height, weight)
+}
+
+unsafe fn make_icon_font(height: i32) -> HFONT {
+    for face in ["Segoe Fluent Icons", "Segoe MDL2 Assets", "Segoe UI Symbol"] {
+        let font = make_font_face(face, height, 400);
+        let hdc = GetDC(None);
+        if !hdc.is_invalid() {
+            let old = SelectObject(hdc, font.into());
+            let mut actual = [0u16; 32];
+            let n = GetTextFaceW(hdc, Some(&mut actual));
+            SelectObject(hdc, old);
+            ReleaseDC(None, hdc);
+            if n > 1 && String::from_utf16_lossy(&actual[..n as usize - 1]) == face {
+                return font;
+            }
+        }
+        let _ = DeleteObject(font.into());
+    }
+    make_font(height, 400)
+}
+
 unsafe fn fit_font(dc: HDC, text: &str, max_h: i32, max_w: i32, weight: i32) -> HFONT {
     let wide_text: Vec<u16> = text.encode_utf16().collect();
     let mut size = max_h.clamp(8, 200);
@@ -276,7 +529,6 @@ unsafe fn fit_font(dc: HDC, text: &str, max_h: i32, max_w: i32, weight: i32) -> 
     font
 }
 
-/// Width of `text` in the currently selected font.
 unsafe fn text_width(dc: HDC, font: HFONT, text: &str) -> i32 {
     let units: Vec<u16> = text.encode_utf16().collect();
     let old = SelectObject(dc, font.into());
@@ -290,26 +542,9 @@ unsafe fn text_width(dc: HDC, font: HFONT, text: &str) -> i32 {
     }
 }
 
-/// Descriptions of the current phase, longest first.
-///
-/// The window can be narrower than the word, so the caller picks the longest
-/// one that fits rather than letting it ellipsize into "Focus paus...". Being
-/// paused is *not* said here: it is drawn as an icon beside the clock, which
-/// survives at sizes where no text does.
-fn label_variants(state: &State) -> Vec<String> {
-    match state {
-        State::Idle => vec!["Idle".into()],
-        State::Running { phase, .. } | State::Paused { phase, .. } => match phase {
-            Phase::Focus => vec!["Focus".into()],
-            _ => vec![phase.label().to_string(), "Break".into()],
-        },
-    }
-}
-
-/// Two upright bars: the pause icon, drawn beside the clock.
 unsafe fn pause_glyph(dc: HDC, x: i32, cy: i32, size: i32, colour: COLORREF) {
-    let bar = (size as f32 * 0.30).round().max(2.0) as i32;
-    let gap = (size as f32 * 0.26).round().max(2.0) as i32;
+    let bar = (size as f32 * 0.28).round().max(2.0) as i32;
+    let gap = (size as f32 * 0.24).round().max(2.0) as i32;
     let top = cy - size / 2;
     let brush = CreateSolidBrush(colour);
     for i in 0..2 {
@@ -325,21 +560,19 @@ unsafe fn pause_glyph(dc: HDC, x: i32, cy: i32, size: i32, colour: COLORREF) {
     let _ = DeleteObject(brush.into());
 }
 
-/// Width the pause icon needs, including the gap before the clock.
 fn glyph_advance(size: i32) -> i32 {
-    let bar = (size as f32 * 0.30).round().max(2.0) as i32;
-    let gap = (size as f32 * 0.26).round().max(2.0) as i32;
-    bar * 2 + gap + (size as f32 * 0.45).round() as i32
+    let bar = (size as f32 * 0.28).round().max(2.0) as i32;
+    let gap = (size as f32 * 0.24).round().max(2.0) as i32;
+    bar * 2 + gap + (size as f32 * 0.42).round() as i32
 }
 
-/// Draw the shared antialiased muted mark beside the clock.
 unsafe fn mute_glyph(dc: HDC, x: i32, cy: i32, size: i32, colour: COLORREF) {
-    let rgb = (
+    let rgb_tuple = (
         (colour.0 & 0xFF) as u8,
         ((colour.0 >> 8) & 0xFF) as u8,
         ((colour.0 >> 16) & 0xFF) as u8,
     );
-    let pixels = crate::ui::icon::mute_mark_pixels(size, rgb);
+    let pixels = crate::ui::icon::mute_mark_pixels(size, rgb_tuple);
 
     let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
     let info = BITMAPINFO {
@@ -389,12 +622,10 @@ unsafe fn mute_glyph(dc: HDC, x: i32, cy: i32, size: i32, colour: COLORREF) {
     let _ = DeleteObject(bmp.into());
 }
 
-/// Width the muted mark needs, including the gap after it.
 fn mute_advance(size: i32) -> i32 {
-    size + (size as f32 * 0.38).round() as i32
+    size + (size as f32 * 0.35).round() as i32
 }
 
-/// The small marks that share the clock's line: muted, and paused.
 #[derive(Clone, Copy)]
 struct Marks {
     muted: bool,
@@ -402,7 +633,6 @@ struct Marks {
 }
 
 impl Marks {
-    /// Width both marks take before the clock starts.
     fn advance(self, glyph_size: i32) -> i32 {
         let muted = if self.muted {
             mute_advance(glyph_size)
@@ -418,8 +648,6 @@ impl Marks {
     }
 }
 
-/// Draw the muted mark, the pause icon (when paused) and the clock as one
-/// aligned group.
 #[allow(clippy::too_many_arguments)]
 unsafe fn draw_clock_group(
     dc: HDC,
@@ -429,26 +657,17 @@ unsafe fn draw_clock_group(
     text_colour: COLORREF,
     accent: COLORREF,
     area: RECT,
-    align: DRAW_TEXT_FORMAT,
 ) {
     let clock_w = text_width(dc, font, time);
     let cy = (area.top + area.bottom) / 2;
-    let glyph_size = ((area.bottom - area.top) as f32 * 0.42).round() as i32;
-    let glyph_size = glyph_size.clamp(6, 40);
+    let glyph_size = ((area.bottom - area.top) as f32 * 0.38).round() as i32;
+    let glyph_size = glyph_size.clamp(6, 36);
     let advance = marks.advance(glyph_size);
     let total = advance + clock_w;
-
-    let x = if align == DT_CENTER {
-        area.left + ((area.right - area.left) - total) / 2
-    } else if align == DT_RIGHT {
-        area.right - total
-    } else {
-        area.left
-    }
-    .max(area.left);
+    let x = (area.left + ((area.right - area.left) - total) / 2).max(area.left);
 
     if marks.muted {
-        mute_glyph(dc, x, cy, glyph_size, COLORREF(TEXT));
+        mute_glyph(dc, x, cy, glyph_size, text_colour);
     }
     if marks.paused {
         let after_mark = if marks.muted {
@@ -477,15 +696,94 @@ unsafe fn draw_clock_group(
     SelectObject(dc, old);
 }
 
-/// The longest variant that fits `max_w`, or `None` if even the shortest does
-/// not - in which case the coloured stripe carries the meaning on its own.
-unsafe fn pick_label(dc: HDC, font: HFONT, state: &State, max_w: i32) -> Option<String> {
-    if max_w < 16 {
-        return None;
+#[allow(clippy::too_many_arguments)]
+unsafe fn draw_mode_pill(
+    dc: HDC,
+    font: HFONT,
+    r: RECT,
+    label: &str,
+    dot_colour: COLORREF,
+    text_colour: COLORREF,
+    hovered: bool,
+    small: bool,
+) {
+    let fill = CreateSolidBrush(if hovered { PILL_HOVER } else { PILL_BG });
+    let pen = CreatePen(PS_SOLID, 1, if hovered { BORDER } else { PILL_BG });
+    let old_brush = SelectObject(dc, fill.into());
+    let old_pen = SelectObject(dc, pen.into());
+    let _ = RoundRect(dc, r.left, r.top, r.right, r.bottom, 8, 8);
+    SelectObject(dc, old_brush);
+    SelectObject(dc, old_pen);
+    let _ = DeleteObject(fill.into());
+    let _ = DeleteObject(pen.into());
+
+    let dot_r = if small { 2 } else { 3 };
+    let dot_cx = r.left + if small { 7 } else { 9 };
+    let dot_cy = (r.top + r.bottom) / 2;
+    let dot_brush = CreateSolidBrush(dot_colour);
+    let dot_pen = CreatePen(PS_SOLID, 1, dot_colour);
+    let ob = SelectObject(dc, dot_brush.into());
+    let op = SelectObject(dc, dot_pen.into());
+    let _ = Ellipse(
+        dc,
+        dot_cx - dot_r,
+        dot_cy - dot_r,
+        dot_cx + dot_r + 1,
+        dot_cy + dot_r + 1,
+    );
+    SelectObject(dc, ob);
+    SelectObject(dc, op);
+    let _ = DeleteObject(dot_brush.into());
+    let _ = DeleteObject(dot_pen.into());
+
+    let old_font = SelectObject(dc, font.into());
+    SetTextColor(dc, text_colour);
+    let mut tr = RECT {
+        left: dot_cx + dot_r + if small { 4 } else { 5 },
+        top: r.top,
+        right: r.right - 3,
+        bottom: r.bottom,
+    };
+    let lw = wide(label);
+    DrawTextW(
+        dc,
+        &mut lw.as_pcwstr().as_wide().to_vec(),
+        &mut tr,
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+    );
+    SelectObject(dc, old_font);
+}
+
+unsafe fn draw_reset_btn(
+    dc: HDC,
+    icon_font: HFONT,
+    r: RECT,
+    icon_colour: COLORREF,
+    hovered: bool,
+) {
+    if hovered {
+        let fill = CreateSolidBrush(RESET_HOVER);
+        let pen = CreatePen(PS_SOLID, 1, BORDER);
+        let old_brush = SelectObject(dc, fill.into());
+        let old_pen = SelectObject(dc, pen.into());
+        let _ = RoundRect(dc, r.left, r.top, r.right, r.bottom, 8, 8);
+        SelectObject(dc, old_brush);
+        SelectObject(dc, old_pen);
+        let _ = DeleteObject(fill.into());
+        let _ = DeleteObject(pen.into());
     }
-    label_variants(state)
-        .into_iter()
-        .find(|c| text_width(dc, font, c) <= max_w)
+
+    let old_font = SelectObject(dc, icon_font.into());
+    SetTextColor(dc, icon_colour);
+    let mut tr = r;
+    let mut glyph: Vec<u16> = "\u{E72C}".encode_utf16().collect();
+    DrawTextW(
+        dc,
+        &mut glyph,
+        &mut tr,
+        DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX,
+    );
+    SelectObject(dc, old_font);
 }
 
 unsafe fn paint(hwnd: HWND, st: &mut State_) {
@@ -505,159 +803,95 @@ unsafe fn paint(hwnd: HWND, st: &mut State_) {
     let old = SelectObject(mem, bmp.into());
 
     let app = &*st.app;
+    let mode = app.orch.timer.mode();
     let state = app.orch.timer.state();
-    let idle = matches!(state, State::Idle);
-    let accent = state
-        .phase()
-        .map(phase_accent)
-        .unwrap_or(rgb(0x7A, 0x74, 0x70));
+    let running = state.is_running();
+    let paused = state.is_paused();
+    let active = state.is_active();
+    let small = app.config().display.pill_size == PillSize::Small || w < 148;
+    let accent = state_accent(mode, state);
 
-    let bg = CreateSolidBrush(COLORREF(if idle { BG_IDLE } else { BG }));
+    let bg = CreateSolidBrush(if active { BG } else { BG_IDLE });
     FillRect(mem, &rc, bg);
     let _ = DeleteObject(bg.into());
 
     let stacked = h >= LABEL_MIN_H;
-    let pad_x = (w / 16).clamp(6, 14);
-    let bar_h = (h / 10).clamp(3, 8);
-    let paused = matches!(state, State::Paused { .. });
-    let marks = Marks {
-        muted: app.orch.dnd_active() && app.config().dnd.mute_window,
-        paused,
+    let bar_h = if stacked {
+        (h / 12).clamp(3, 6)
+    } else if small {
+        2
+    } else {
+        3
     };
+    let z = zones(w, h, active, stacked, small);
 
-    let time = match state.remaining() {
+    let time = match state.display_duration() {
         Some(d) => crate::orchestrator::mmss(d),
-        None => "--:--".into(),
+        None => match mode {
+            Mode::Timer => "00:00".into(),
+            Mode::Focus => crate::orchestrator::mmss(app.config().preset().duration_of(Phase::Focus)),
+        },
     };
-    let label = match state {
-        State::Idle => "Idle".to_string(),
-        State::Running { phase, .. } => phase.label().to_string(),
-        State::Paused { phase, .. } => format!("{} paused", phase.label()),
-    };
+    let pill = pill_label(mode, state, small && !stacked);
 
-    let stripe_w = if stacked { 0 } else { (w / 40).clamp(3, 5) };
-    let text_left = pad_x + stripe_w;
-
-    // Rebuild the fonts only when the shape of the window or the length of the
-    // string changes; measuring on every tick would be wasteful.
-    let key = (w, h, stacked, (time.len() + label.len()) as i32);
+    let key = (w, h, stacked, small, time.len() as i32);
     if st.fitted_for != key {
         if !st.font.is_invalid() {
             let _ = DeleteObject(st.font.into());
             let _ = DeleteObject(st.font_small.into());
+            let _ = DeleteObject(st.icon_font.into());
         }
-        if stacked {
-            let avail_h = (h - bar_h - (h as f32 * 0.22) as i32).max(8);
-            st.font = fit_font(mem, &time, avail_h, (w - pad_x * 2).max(8), 600);
-            st.font_small = make_font(((h as f32 * 0.15) as i32).clamp(10, 20), 400);
+        let clock_w = (z.clock.right - z.clock.left).max(16);
+        let clock_h = (z.clock.bottom - z.clock.top).max(12);
+        let avail_h = if stacked {
+            (clock_h as f32 * 0.82) as i32
+        } else if small {
+            (clock_h - 4).clamp(10, 18)
         } else {
-            // Side-by-side: the clock takes the right half so the phase stays
-            // readable next to it.
-            let avail_h = (h - bar_h - 4).max(8);
-            let avail_w = ((w - text_left - pad_x) as f32 * 0.52) as i32;
-            st.font = fit_font(mem, &time, avail_h, avail_w.max(8), 600);
-            st.font_small = make_font((avail_h as f32 * 0.44) as i32, 500);
-        }
+            (clock_h - 4).max(10)
+        };
+        st.font = fit_font(mem, &time, avail_h, clock_w, 600);
+        st.font_small = make_font(if stacked { 12 } else if small { 11 } else { 13 }, 500);
+        st.icon_font = make_icon_font(if stacked { 12 } else if small { 11 } else { 13 });
         st.fitted_for = key;
     }
 
     SetBkMode(mem, TRANSPARENT);
-    let label_colour = if paused { accent } else { COLORREF(TEXT_DIM) };
+    let time_colour = if running { TEXT_RUNNING } else { TEXT_PAUSED };
+    let label_colour = if running { LABEL_ACTIVE } else { LABEL_DIM };
 
-    if stacked {
-        if let Some(text) = pick_label(mem, st.font_small, state, w - pad_x * 2) {
-            let old_font = SelectObject(mem, st.font_small.into());
-            SetTextColor(mem, label_colour);
-            let mut lr = RECT {
-                left: pad_x,
-                top: (h as f32 * 0.06) as i32,
-                right: w - pad_x,
-                bottom: h,
-            };
-            let lw = wide(&text);
-            DrawTextW(
-                mem,
-                &mut lw.as_pcwstr().as_wide().to_vec(),
-                &mut lr,
-                DT_CENTER | DT_TOP | DT_SINGLELINE,
-            );
-            SelectObject(mem, old_font);
-        }
-
-        draw_clock_group(
+    if let Some(pr) = z.pill {
+        draw_mode_pill(
             mem,
-            st.font,
-            &time,
-            marks,
-            COLORREF(if idle { TEXT_DIM } else { TEXT }),
+            st.font_small,
+            pr,
+            pill,
             accent,
-            RECT {
-                left: pad_x,
-                top: (h as f32 * 0.24) as i32,
-                right: w - pad_x,
-                bottom: h - bar_h,
-            },
-            DT_CENTER,
+            label_colour,
+            st.hover == HitZone::ModePill,
+            small && !stacked,
         );
-    } else {
-        // A coloured stripe down the left edge: at taskbar height it is the
-        // fastest way to see focus vs break vs paused without reading anything.
-        let sr = RECT {
-            left: 0,
-            top: 0,
-            right: stripe_w,
-            bottom: h - bar_h,
+    }
+
+    let marks = Marks {
+        muted: app.orch.dnd_active() && app.config().dnd.mute_window,
+        paused,
+    };
+    draw_clock_group(mem, st.font, &time, marks, time_colour, accent, z.clock);
+
+    if let Some(rr) = z.reset {
+        let icon_colour = if st.hover == HitZone::ResetBtn {
+            TEXT_RUNNING
+        } else {
+            LABEL_DIM
         };
-        let sb = CreateSolidBrush(accent);
-        FillRect(mem, &sr, sb);
-        let _ = DeleteObject(sb.into());
-
-        // Reserve the clock's own width first, then offer the label whatever is
-        // left. Letting both spans cover the full width made them overlap.
-        let glyph_size = (((h - bar_h) as f32 * 0.42).round() as i32).clamp(6, 40);
-        let group_w = text_width(mem, st.font, &time) + marks.advance(glyph_size);
-        let clock_left = (w - pad_x - group_w).max(text_left);
-        let label_left = text_left + 4;
-        let chosen = pick_label(mem, st.font_small, state, clock_left - 8 - label_left);
-
-        draw_clock_group(
+        draw_reset_btn(
             mem,
-            st.font,
-            &time,
-            marks,
-            COLORREF(if idle { TEXT_DIM } else { TEXT }),
-            accent,
-            RECT {
-                left: text_left,
-                top: 0,
-                right: w - pad_x,
-                bottom: h - bar_h,
-            },
-            if chosen.is_some() {
-                DT_RIGHT
-            } else {
-                DT_CENTER
-            },
+            st.icon_font,
+            rr,
+            icon_colour,
+            st.hover == HitZone::ResetBtn,
         );
-
-        if let Some(text) = chosen {
-            let old_font = SelectObject(mem, st.font_small.into());
-            SetTextColor(mem, label_colour);
-            let mut lr = RECT {
-                left: label_left,
-                top: 0,
-                right: clock_left - 8,
-                bottom: h - bar_h,
-            };
-            let lw = wide(&text);
-            DrawTextW(
-                mem,
-                &mut lw.as_pcwstr().as_wide().to_vec(),
-                &mut lr,
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE,
-            );
-            SelectObject(mem, old_font);
-        }
     }
 
     let bar_top = h - bar_h;
@@ -667,11 +901,11 @@ unsafe fn paint(hwnd: HWND, st: &mut State_) {
         right: w,
         bottom: h,
     };
-    let tb = CreateSolidBrush(COLORREF(TRACK));
+    let tb = CreateSolidBrush(TRACK);
     FillRect(mem, &track_rect, tb);
     let _ = DeleteObject(tb.into());
 
-    if !idle {
+    if active {
         let filled = (w as f32 * state.progress()).round() as i32;
         if filled > 0 {
             let fr = RECT {
@@ -686,7 +920,7 @@ unsafe fn paint(hwnd: HWND, st: &mut State_) {
         }
     }
 
-    let border = CreateSolidBrush(COLORREF(BORDER));
+    let border = CreateSolidBrush(BORDER);
     FrameRect(mem, &rc, border);
     let _ = DeleteObject(border.into());
 
@@ -697,20 +931,24 @@ unsafe fn paint(hwnd: HWND, st: &mut State_) {
     let _ = EndPaint(hwnd, &ps);
 }
 
-/// Window procedure for the compact window.
-///
-/// The window has no caption, which means Windows provides nothing to drag it
-/// by and no usable sizing border, so the frame is handled here:
-///
-/// * `WM_NCCALCSIZE` claims the whole window as client area. `WS_THICKFRAME` is
-///   still set, because Windows only allows resizing for windows that have it,
-///   but its border would otherwise be drawn around our own painting.
-/// * `WM_NCHITTEST` reports the outer few pixels as resize handles and
-///   everything else as client. Without it neither resizing nor moving works.
-/// * `WM_LBUTTONDOWN` hands the press to the system move loop with the real
-///   cursor position, then decides after the fact whether it was a drag or a
-///   click. Passing zero coordinates leaves Windows thinking the press happened
-///   at the top-left corner, and the drag silently never starts.
+unsafe fn current_zones(hwnd: HWND, st: &State_) -> Zones {
+    let mut rc = RECT::default();
+    let _ = GetClientRect(hwnd, &mut rc);
+    let app = &*st.app;
+    let active = app.orch.timer.state().is_active();
+    let stacked = rc.bottom >= LABEL_MIN_H;
+    let small = app.config().display.pill_size == PillSize::Small || rc.right < 148;
+    zones(rc.right, rc.bottom, active, stacked, small)
+}
+
+unsafe fn dispatch_zone_click(app: &mut App, zone: HitZone) {
+    match zone {
+        HitZone::ModePill => app.mini_switch_mode(),
+        HitZone::ResetBtn => app.mini_reset(),
+        HitZone::Clock | HitZone::None => app.mini_clicked(),
+    }
+}
+
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut State_;
     if ptr.is_null() {
@@ -723,7 +961,23 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
 
         WM_NCCALCSIZE if wparam.0 != 0 => LRESULT(0),
 
+        WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+
+        WM_SETCURSOR => {
+            if (lparam.0 & 0xFFFF) as u32 == HTCLIENT {
+                if let Ok(hand) = LoadCursorW(None, IDC_HAND) {
+                    SetCursor(Some(hand));
+                    return LRESULT(1);
+                }
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+
         WM_NCHITTEST => {
+            let display = &(*st.app).config().display;
+            if display.lock_position || display.fit_to_taskbar {
+                return LRESULT(HTCLIENT as isize);
+            }
             let sx = (lparam.0 & 0xFFFF) as i16 as i32;
             let sy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
             let mut r = RECT::default();
@@ -748,6 +1002,37 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(ht as isize)
         }
 
+        WM_MOUSEMOVE => {
+            if !st.tracking_leave {
+                let mut tme = TRACKMOUSEEVENT {
+                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: hwnd,
+                    dwHoverTime: 0,
+                };
+                if TrackMouseEvent(&mut tme).is_ok() {
+                    st.tracking_leave = true;
+                }
+            }
+            let cx = (lparam.0 & 0xFFFF) as i16 as i32;
+            let cy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let next = hit_test(current_zones(hwnd, st), cx, cy);
+            if next != st.hover {
+                st.hover = next;
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+            LRESULT(0)
+        }
+
+        WM_MOUSELEAVE => {
+            st.tracking_leave = false;
+            if st.hover != HitZone::None {
+                st.hover = HitZone::None;
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+            LRESULT(0)
+        }
+
         WM_PAINT => {
             paint(hwnd, st);
             LRESULT(0)
@@ -756,20 +1041,24 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_GETMINMAXINFO => {
             let mmi = lparam.0 as *mut MINMAXINFO;
             if !mmi.is_null() {
-                (*mmi).ptMinTrackSize = windows::Win32::Foundation::POINT { x: MIN_W, y: MIN_H };
+                (*mmi).ptMinTrackSize = POINT { x: MIN_W, y: MIN_H };
             }
             LRESULT(0)
         }
 
-        // With no caption there is nothing to drag by, so the whole body drags
-        // the window. Handing the press straight to WM_NCLBUTTONDOWN starts
-        // Windows' own move loop, which blocks until the button is released;
-        // if the pointer never really moved, treat it as a click instead.
         WM_LBUTTONDOWN => {
-            let mut before = windows::Win32::Foundation::POINT::default();
+            let cx = (lparam.0 & 0xFFFF) as i16 as i32;
+            let cy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let zone = hit_test(current_zones(hwnd, st), cx, cy);
+            if (*st.app).config().display.lock_position {
+                dispatch_zone_click(&mut *st.app, zone);
+                return LRESULT(0);
+            }
+
+            let mut before = POINT::default();
             let _ = GetCursorPos(&mut before);
             let packed = LPARAM(((before.y as isize) << 16) | (before.x as isize & 0xFFFF));
-            let _ = windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture();
+            let _ = ReleaseCapture();
             SendMessageW(
                 hwnd,
                 WM_NCLBUTTONDOWN,
@@ -777,11 +1066,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 Some(packed),
             );
 
-            let mut after = windows::Win32::Foundation::POINT::default();
+            let mut after = POINT::default();
             let _ = GetCursorPos(&mut after);
             if (after.x - before.x).abs() <= DRAG_SLOP && (after.y - before.y).abs() <= DRAG_SLOP {
-                (*st.app).mini_clicked();
+                dispatch_zone_click(&mut *st.app, zone);
             } else {
+                let display = (*st.app).config().display.clone();
+                if display.fit_to_taskbar {
+                    sync_layout(hwnd, &display);
+                }
                 (*st.app).mini_geometry_changed();
             }
             LRESULT(0)
@@ -793,6 +1086,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
 
         WM_EXITSIZEMOVE => {
+            let display = (*st.app).config().display.clone();
+            if display.fit_to_taskbar {
+                sync_layout(hwnd, &display);
+            }
             (*st.app).mini_geometry_changed();
             LRESULT(0)
         }
@@ -812,6 +1109,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             if !st.font.is_invalid() {
                 let _ = DeleteObject(st.font.into());
                 let _ = DeleteObject(st.font_small.into());
+                let _ = DeleteObject(st.icon_font.into());
             }
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             LRESULT(0)

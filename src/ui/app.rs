@@ -6,16 +6,19 @@ use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::RemoteDesktop::{
+    WTSRegisterSessionNotification, WTSUnRegisterSessionNotification, NOTIFY_FOR_THIS_SESSION,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::cli::Command;
-use crate::config::Config;
+use crate::config::{Config, PillSize, TaskbarDock};
 use crate::orchestrator::{Orchestrator, UiEvent};
 use crate::os::dnd::worker::DndWorker;
 use crate::os::sound;
 use crate::session;
-use crate::timer::{Phase, Timer};
+use crate::timer::{Mode, Phase, Timer};
 use crate::ui::hotkeys::{self, Hotkeys};
 use crate::ui::icon::{self, OwnedIcon, Visual};
 use crate::ui::tray::Tray;
@@ -42,16 +45,28 @@ const TICK_MS: u32 = 500;
 
 const HOTKEY_TOGGLE: i32 = 1;
 const HOTKEY_SKIP: i32 = 2;
+const HOTKEY_RESET: i32 = 3;
+const HOTKEY_SWITCH_MODE: i32 = 4;
 
 const ID_TOGGLE: usize = 1001;
 const ID_START_FOCUS: usize = 1002;
 const ID_START_BREAK: usize = 1003;
+const ID_START_TIMER: usize = 1010;
+const ID_RESET: usize = 1011;
+const ID_MODE_FOCUS: usize = 1012;
+const ID_MODE_TIMER: usize = 1013;
 const ID_STOP: usize = 1004;
 const ID_SKIP: usize = 1005;
 const ID_SETTINGS: usize = 1006;
 const ID_EXIT: usize = 1007;
 const ID_HIDE_MINI: usize = 1008;
 const ID_RESET_MINI: usize = 1009;
+const ID_SIZE_LARGE: usize = 1014;
+const ID_SIZE_SMALL: usize = 1015;
+const ID_FIT_TASKBAR: usize = 1016;
+const ID_LOCK_POS: usize = 1017;
+const ID_DOCK_LEFT: usize = 1018;
+const ID_DOCK_RIGHT: usize = 1019;
 const ID_PRESET_BASE: usize = 2000;
 
 /// The application icon, as embedded in the executable by `build.rs`.
@@ -116,6 +131,8 @@ pub struct App {
     /// tray menu, settings, and the compact window must not change the
     /// session until the user answers.
     confirming: bool,
+    /// Last observed screensaver state for edge-triggered auto-pause.
+    screensaver_active: bool,
 }
 
 /// Entry point for the UI. Blocks until the user exits.
@@ -150,7 +167,7 @@ pub fn run(
         };
         RegisterClassW(&wc);
 
-        let title = wide("taskbar-focus");
+        let title = wide("Awi Focus Tracker");
 
         let hwnd = CreateWindowExW(
             WS_EX_TOOLWINDOW,
@@ -197,26 +214,27 @@ pub fn run(
             alert_paused_timer: false,
             alert_generation: 0,
             confirming: false,
+            screensaver_active: is_screensaver_running(),
         });
 
+        let _ = WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION);
         app.register_hotkeys();
         let ptr = Box::into_raw(app);
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
 
         let app = &mut *ptr;
 
+        let _ = crate::os::startup::sync(app.orch.config.behavior.start_with_windows);
         app.sync_mini_window();
         app.refresh();
 
         if first_run {
             app.tray.notify(
-                "taskbar-focus is running",
-                "Look for the ring icon in the notification area - click the ^ arrow \
-                 and drag it onto the taskbar to keep it visible. Left-click starts a \
-                 focus session; right-click opens the menu.",
+                "Awi Focus Tracker is running",
+                "Use the taskbar bar to start, pause, or switch between Timer and Focus. \
+                 Right-click for size, lock, presets, reset, stop, and settings.",
             );
             let _ = app.orch.config.save();
-            app.open_settings();
         }
 
         if initial.is_remote_control() {
@@ -259,6 +277,16 @@ impl App {
                 failed.push(self.orch.config.hotkeys.skip.clone());
             }
         }
+        if let Some(a) = hotkeys::parse(&self.orch.config.hotkeys.reset) {
+            if !self.hotkeys.register(HOTKEY_RESET, a) {
+                failed.push(self.orch.config.hotkeys.reset.clone());
+            }
+        }
+        if let Some(a) = hotkeys::parse(&self.orch.config.hotkeys.switch_mode) {
+            if !self.hotkeys.register(HOTKEY_SWITCH_MODE, a) {
+                failed.push(self.orch.config.hotkeys.switch_mode.clone());
+            }
+        }
         if !failed.is_empty() {
             self.tray.notify(
                 "Hotkey unavailable",
@@ -270,13 +298,11 @@ impl App {
     /// Create or destroy the compact timer window to match settings.
     fn sync_mini_window(&mut self) {
         let want = self.orch.config.display.mini_window;
-        let topmost = self.orch.config.display.always_on_top;
         match (want, self.mini_hwnd) {
             (true, None) => {
-                let geo = self.orch.config.display.mini_geometry;
-                self.mini_hwnd = crate::ui::mini::open(self as *mut App, geo, topmost);
+                self.mini_hwnd = crate::ui::mini::open(self as *mut App, &self.orch.config.display);
             }
-            (true, Some(h)) => crate::ui::mini::set_topmost(h, topmost),
+            (true, Some(h)) => crate::ui::mini::sync_layout(h, &self.orch.config.display),
             (false, Some(h)) => {
                 unsafe {
                     let _ = DestroyWindow(h);
@@ -290,6 +316,17 @@ impl App {
     /// Clicking the compact window body behaves like the tray icon.
     pub fn mini_clicked(&mut self) {
         self.handle_command(&Command::Toggle);
+    }
+
+    /// Clicking the mode pill in the taskbar widget switches between Focus and Timer.
+    pub fn mini_switch_mode(&mut self) {
+        let next = self.orch.timer.mode().toggled();
+        self.handle_command(&Command::SetMode(next));
+    }
+
+    /// Clicking the reset control in the taskbar widget resets the active session or timer.
+    pub fn mini_reset(&mut self) {
+        self.handle_command(&Command::Reset);
     }
 
     /// Forget the saved size and position, putting the window back to the
@@ -385,7 +422,7 @@ impl App {
         }
         if let Some(icon) = icon::render_mute_icon(icon::tray_icon_size()) {
             self.mute_tray
-                .set(icon.handle(), "Notifications are muted - taskbar-focus");
+                .set(icon.handle(), "Notifications are muted - Awi Focus Tracker");
             self.mute_icon = Some(icon);
         }
     }
@@ -403,7 +440,7 @@ impl App {
                 UiEvent::Alert { title, body, event } => visual_alerts.push((title, body, event)),
                 UiEvent::Refresh => {}
                 UiEvent::Warn(message) => {
-                    self.tray.notify("taskbar-focus", &message);
+                    self.tray.notify("Awi Focus Tracker", &message);
                     notification_sent = true;
                 }
             }
@@ -521,8 +558,11 @@ impl App {
             cmd,
             Command::Stop
                 | Command::Skip
+                | Command::Reset
                 | Command::StartFocus
                 | Command::StartBreak
+                | Command::StartTimer
+                | Command::SetMode(_)
                 | Command::Toggle
         ) {
             self.drop_alert();
@@ -531,13 +571,24 @@ impl App {
         self.apply_events(events);
     }
 
+    /// Pause any active running interval when the user steps away or shuts down.
+    fn pause_for_system_away(&mut self, reason: &str) {
+        if self.orch.timer.state().is_running() {
+            crate::audit::log(&format!("auto-pause: {reason}"));
+            let events = self.orch.dispatch(&Command::Pause);
+            self.apply_events(events);
+        } else {
+            session::save(&self.orch.timer);
+        }
+    }
+
     /// In strict mode, abandoning a *running* focus session needs a deliberate
     /// answer - the whole point is to defeat an absent-minded click.
     fn needs_confirmation(&self, cmd: &Command) -> bool {
         if !self.orch.config.behavior.strict_focus {
             return false;
         }
-        if !matches!(cmd, Command::Stop | Command::Skip) {
+        if !matches!(cmd, Command::Stop | Command::Skip | Command::Reset) {
             return false;
         }
         self.orch.timer.state().is_running()
@@ -545,10 +596,10 @@ impl App {
     }
 
     fn confirm(&mut self, cmd: &Command) -> bool {
-        let (title, action) = if matches!(cmd, Command::Skip) {
-            ("Skip this focus session?", "Skip")
-        } else {
-            ("Stop this focus session?", "Stop")
+        let (title, action) = match cmd {
+            Command::Skip => ("Skip this focus session?", "Skip"),
+            Command::Reset => ("Reset this focus session?", "Reset"),
+            _ => ("Stop this focus session?", "Stop"),
         };
         let body = match self
             .orch
@@ -590,7 +641,9 @@ impl App {
         unsafe {
             let Ok(menu) = CreatePopupMenu() else { return };
             let running = self.orch.timer.state().is_running();
-            let active = self.orch.timer.state().phase().is_some();
+            let active = self.orch.timer.state().is_active();
+            let has_phase = self.orch.timer.state().phase().is_some();
+            let mode = self.orch.timer.mode();
 
             let _ = AppendMenuW(
                 menu,
@@ -600,10 +653,6 @@ impl App {
             );
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
 
-            // Menus put anything after a tab in the accelerator column, which
-            // is where a shortcut belongs. Only shown when the binding is
-            // actually enabled and parses, so the menu never advertises a
-            // shortcut that does nothing.
             let shortcut = |configured: &str| -> String {
                 if self.orch.config.hotkeys.enabled && hotkeys::parse(configured).is_some() {
                     configured.trim().to_string()
@@ -613,11 +662,14 @@ impl App {
             };
             let toggle_key = shortcut(&self.orch.config.hotkeys.toggle);
             let skip_key = shortcut(&self.orch.config.hotkeys.skip);
+            let reset_key = shortcut(&self.orch.config.hotkeys.reset);
+            let mode_key = shortcut(&self.orch.config.hotkeys.switch_mode);
 
-            let toggle_verb = match (active, running) {
-                (false, _) => "Start focus",
-                (true, true) => "Pause",
-                (true, false) => "Resume",
+            let toggle_verb = match (active, running, mode) {
+                (false, _, Mode::Focus) => "Start focus",
+                (false, _, Mode::Timer) => "Start timer",
+                (true, true, _) => "Pause",
+                (true, false, _) => "Resume",
             };
             let toggle_label = if toggle_key.is_empty() {
                 format!("{toggle_verb}\tClick")
@@ -625,6 +677,69 @@ impl App {
                 format!("{toggle_verb}\tClick  \u{2022}  {toggle_key}")
             };
             let _ = AppendMenuW(menu, MF_STRING, ID_TOGGLE, wide(&toggle_label).as_pcwstr());
+
+            let active_flags = if active {
+                MF_STRING
+            } else {
+                MF_STRING | MF_GRAYED
+            };
+            let reset_label = if reset_key.is_empty() {
+                "Reset".to_string()
+            } else {
+                format!("Reset\t{reset_key}")
+            };
+            let _ = AppendMenuW(menu, active_flags, ID_RESET, wide(&reset_label).as_pcwstr());
+            let _ = AppendMenuW(menu, active_flags, ID_STOP, wide("Stop").as_pcwstr());
+
+            let skip_flags = if has_phase {
+                MF_STRING
+            } else {
+                MF_STRING | MF_GRAYED
+            };
+            let skip_label = if skip_key.is_empty() {
+                "Skip to next".to_string()
+            } else {
+                format!("Skip to next\t{skip_key}")
+            };
+            let _ = AppendMenuW(menu, skip_flags, ID_SKIP, wide(&skip_label).as_pcwstr());
+
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+            let mode_suffix = if mode_key.is_empty() {
+                String::new()
+            } else {
+                format!("\t{mode_key}")
+            };
+            let focus_mode_label = if mode == Mode::Timer && !mode_suffix.is_empty() {
+                format!("Mode: Focus session{mode_suffix}")
+            } else {
+                "Mode: Focus session".to_string()
+            };
+            let timer_mode_label = if mode == Mode::Focus && !mode_suffix.is_empty() {
+                format!("Mode: Timer (Stopwatch){mode_suffix}")
+            } else {
+                "Mode: Timer (Stopwatch)".to_string()
+            };
+            let _ = AppendMenuW(
+                menu,
+                if mode == Mode::Focus {
+                    MF_STRING | MF_CHECKED
+                } else {
+                    MF_STRING
+                },
+                ID_MODE_FOCUS,
+                wide(&focus_mode_label).as_pcwstr(),
+            );
+            let _ = AppendMenuW(
+                menu,
+                if mode == Mode::Timer {
+                    MF_STRING | MF_CHECKED
+                } else {
+                    MF_STRING
+                },
+                ID_MODE_TIMER,
+                wide(&timer_mode_label).as_pcwstr(),
+            );
+
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
             let _ = AppendMenuW(
                 menu,
@@ -638,18 +753,12 @@ impl App {
                 ID_START_BREAK,
                 wide("Start break").as_pcwstr(),
             );
-            let disabled = if active {
-                MF_STRING
-            } else {
-                MF_STRING | MF_GRAYED
-            };
-            let skip_label = if skip_key.is_empty() {
-                "Skip to next".to_string()
-            } else {
-                format!("Skip to next\t{skip_key}")
-            };
-            let _ = AppendMenuW(menu, disabled, ID_SKIP, wide(&skip_label).as_pcwstr());
-            let _ = AppendMenuW(menu, disabled, ID_STOP, wide("Stop").as_pcwstr());
+            let _ = AppendMenuW(
+                menu,
+                MF_STRING,
+                ID_START_TIMER,
+                wide("Start timer").as_pcwstr(),
+            );
 
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
             if let Ok(sub) = CreatePopupMenu() {
@@ -680,17 +789,100 @@ impl App {
 
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
             let mini_label = if self.mini_hwnd.is_some() {
-                "Hide timer window"
+                "Hide taskbar bar"
             } else {
-                "Show timer window"
+                "Show taskbar bar"
             };
             let _ = AppendMenuW(menu, MF_STRING, ID_HIDE_MINI, wide(mini_label).as_pcwstr());
             if self.mini_hwnd.is_some() {
+                if let Ok(size_sub) = CreatePopupMenu() {
+                    let size = self.orch.config.display.pill_size;
+                    let _ = AppendMenuW(
+                        size_sub,
+                        if size == PillSize::Large {
+                            MF_STRING | MF_CHECKED
+                        } else {
+                            MF_STRING
+                        },
+                        ID_SIZE_LARGE,
+                        wide("Large (default)").as_pcwstr(),
+                    );
+                    let _ = AppendMenuW(
+                        size_sub,
+                        if size == PillSize::Small {
+                            MF_STRING | MF_CHECKED
+                        } else {
+                            MF_STRING
+                        },
+                        ID_SIZE_SMALL,
+                        wide("Small (compact)").as_pcwstr(),
+                    );
+                    let _ = AppendMenuW(
+                        menu,
+                        MF_POPUP,
+                        size_sub.0 as usize,
+                        wide("Bar size").as_pcwstr(),
+                    );
+                }
+
+                let fit = self.orch.config.display.fit_to_taskbar;
+                let lock = self.orch.config.display.lock_position;
+                let _ = AppendMenuW(
+                    menu,
+                    if fit {
+                        MF_STRING | MF_CHECKED
+                    } else {
+                        MF_STRING
+                    },
+                    ID_FIT_TASKBAR,
+                    wide("Fit in taskbar").as_pcwstr(),
+                );
+                let _ = AppendMenuW(
+                    menu,
+                    if lock {
+                        MF_STRING | MF_CHECKED
+                    } else {
+                        MF_STRING
+                    },
+                    ID_LOCK_POS,
+                    wide("Lock position in taskbar").as_pcwstr(),
+                );
+
+                if let Ok(dock_sub) = CreatePopupMenu() {
+                    let dock = self.orch.config.display.taskbar_dock;
+                    let _ = AppendMenuW(
+                        dock_sub,
+                        if dock == TaskbarDock::Left {
+                            MF_STRING | MF_CHECKED
+                        } else {
+                            MF_STRING
+                        },
+                        ID_DOCK_LEFT,
+                        wide("Left").as_pcwstr(),
+                    );
+                    let _ = AppendMenuW(
+                        dock_sub,
+                        if dock == TaskbarDock::Right {
+                            MF_STRING | MF_CHECKED
+                        } else {
+                            MF_STRING
+                        },
+                        ID_DOCK_RIGHT,
+                        wide("Right (near clock)").as_pcwstr(),
+                    );
+                    let _ = AppendMenuW(
+                        menu,
+                        MF_POPUP,
+                        dock_sub.0 as usize,
+                        wide("Taskbar side").as_pcwstr(),
+                    );
+                }
+
                 let _ = AppendMenuW(
                     menu,
                     MF_STRING,
                     ID_RESET_MINI,
-                    wide("Reset window size").as_pcwstr(),
+                    wide("Reset bar position").as_pcwstr(),
                 );
             }
             let _ = AppendMenuW(
@@ -727,12 +919,59 @@ impl App {
             ID_TOGGLE => self.handle_command(&Command::Toggle),
             ID_START_FOCUS => self.handle_command(&Command::StartFocus),
             ID_START_BREAK => self.handle_command(&Command::StartBreak),
+            ID_START_TIMER => self.handle_command(&Command::StartTimer),
+            ID_MODE_FOCUS => self.handle_command(&Command::SetMode(Mode::Focus)),
+            ID_MODE_TIMER => self.handle_command(&Command::SetMode(Mode::Timer)),
+            ID_RESET => self.handle_command(&Command::Reset),
             ID_STOP => self.handle_command(&Command::Stop),
             ID_SKIP => self.handle_command(&Command::Skip),
             ID_HIDE_MINI => {
                 self.orch.config.display.mini_window = !self.orch.config.display.mini_window;
                 let _ = self.orch.config.save();
                 self.sync_mini_window();
+            }
+            ID_SIZE_LARGE => {
+                self.orch.config.display.pill_size = PillSize::Large;
+                let _ = self.orch.config.save();
+                self.sync_mini_window();
+                self.refresh();
+            }
+            ID_SIZE_SMALL => {
+                self.orch.config.display.pill_size = PillSize::Small;
+                let _ = self.orch.config.save();
+                self.sync_mini_window();
+                self.refresh();
+            }
+            ID_FIT_TASKBAR => {
+                self.orch.config.display.fit_to_taskbar = !self.orch.config.display.fit_to_taskbar;
+                let _ = self.orch.config.save();
+                self.sync_mini_window();
+                self.refresh();
+            }
+            ID_LOCK_POS => {
+                self.orch.config.display.lock_position = !self.orch.config.display.lock_position;
+                let _ = self.orch.config.save();
+                self.refresh();
+            }
+            ID_DOCK_LEFT => {
+                self.orch.config.display.taskbar_dock = TaskbarDock::Left;
+                self.orch.config.display.fit_to_taskbar = true;
+                self.orch.config.display.mini_geometry = None;
+                let _ = self.orch.config.save();
+                if let Some(h) = self.mini_hwnd {
+                    crate::ui::mini::snap_to_dock(h, &self.orch.config.display);
+                }
+                self.refresh();
+            }
+            ID_DOCK_RIGHT => {
+                self.orch.config.display.taskbar_dock = TaskbarDock::Right;
+                self.orch.config.display.fit_to_taskbar = true;
+                self.orch.config.display.mini_geometry = None;
+                let _ = self.orch.config.save();
+                if let Some(h) = self.mini_hwnd {
+                    crate::ui::mini::snap_to_dock(h, &self.orch.config.display);
+                }
+                self.refresh();
             }
             ID_RESET_MINI => self.reset_mini_window(),
             ID_SETTINGS => self.open_settings(),
@@ -767,6 +1006,7 @@ impl App {
     /// Called by the settings window when the user saves.
     pub fn apply_config(&mut self, new: Config) {
         self.orch.replace_config(new);
+        let _ = crate::os::startup::sync(self.orch.config.behavior.start_with_windows);
         let _ = self.orch.config.save();
         self.register_hotkeys();
         self.sync_mini_window();
@@ -783,6 +1023,20 @@ impl App {
     }
 }
 
+fn is_screensaver_running() -> bool {
+    let mut active = 0i32;
+    let ok = unsafe {
+        SystemParametersInfoW(
+            SPI_GETSCREENSAVERRUNNING,
+            0,
+            Some(&mut active as *mut _ as *mut _),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+    }
+    .is_ok();
+    ok && active != 0
+}
+
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut App;
     if ptr.is_null() {
@@ -795,6 +1049,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         app.mute_tray.forget();
         app.mute_icon = None;
         app.last_visual = None;
+        app.sync_mini_window();
         app.refresh();
         return LRESULT(0);
     }
@@ -819,6 +1074,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
 
         WM_TIMER => {
             if wparam.0 == TIMER_ID {
+                let saver_now = is_screensaver_running();
+                if saver_now && !app.screensaver_active && app.orch.config.behavior.auto_pause_on_away
+                {
+                    app.pause_for_system_away("screensaver");
+                }
+                app.screensaver_active = saver_now;
                 let events = app.orch.tick();
                 app.apply_events(events);
             }
@@ -829,6 +1090,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             match wparam.0 as i32 {
                 HOTKEY_TOGGLE => app.handle_command(&Command::Toggle),
                 HOTKEY_SKIP => app.handle_command(&Command::Skip),
+                HOTKEY_RESET => app.handle_command(&Command::Reset),
+                HOTKEY_SWITCH_MODE => {
+                    let next = app.orch.timer.mode().toggled();
+                    app.handle_command(&Command::SetMode(next));
+                }
                 _ => {}
             }
             LRESULT(0)
@@ -850,13 +1116,48 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
 
+        WM_WTSSESSION_CHANGE => {
+            if wparam.0 as u32 == WTS_SESSION_LOCK && app.orch.config.behavior.auto_pause_on_away {
+                app.pause_for_system_away("lock screen");
+            }
+            LRESULT(0)
+        }
+
         WM_POWERBROADCAST => {
             let ev = wparam.0 as u32;
-            if ev == PBT_APMRESUMEAUTOMATIC || ev == PBT_APMRESUMESUSPEND {
+            if ev == PBT_APMSUSPEND && app.orch.config.behavior.auto_pause_on_away {
+                app.pause_for_system_away("sleep");
+            } else if ev == PBT_APMRESUMEAUTOMATIC || ev == PBT_APMRESUMESUSPEND {
+                if app.orch.config.behavior.auto_pause_on_away {
+                    app.pause_for_system_away("wake");
+                }
                 let events = app.orch.tick();
                 app.apply_events(events);
             }
             LRESULT(1)
+        }
+
+        WM_QUERYENDSESSION => {
+            app.pause_for_system_away("shutdown");
+            session::save(&app.orch.timer);
+            LRESULT(1)
+        }
+
+        WM_ENDSESSION => {
+            if wparam.0 != 0 {
+                app.pause_for_system_away("shutdown");
+                session::save(&app.orch.timer);
+            }
+            LRESULT(0)
+        }
+
+        WM_DISPLAYCHANGE | WM_SETTINGCHANGE => {
+            if app.orch.config.display.fit_to_taskbar {
+                if let Some(m) = app.mini_hwnd {
+                    crate::ui::mini::sync_layout(m, &app.orch.config.display);
+                }
+            }
+            LRESULT(0)
         }
 
         WM_COPYDATA => {
@@ -878,6 +1179,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
 
         WM_DESTROY => {
+            let _ = WTSUnRegisterSessionNotification(hwnd);
+            app.pause_for_system_away("exit");
             app.mini_geometry_changed();
             session::save(&app.orch.timer);
             crate::audit::log_stop();
