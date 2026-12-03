@@ -25,13 +25,15 @@ Windows 10 or 11 · 64-bit · No administrator access required · [GitHub Reposi
 
 Download and run **`AwiFocusTracker-Setup.exe`** (`dist/AwiFocusTracker-Setup.exe`):
 
+[![Download AwiFocusTracker-Setup.exe](https://img.shields.io/badge/Download-AwiFocusTracker--Setup.exe-E54D2E?style=for-the-badge&logo=windows&logoColor=white)](https://github.com/awaisqarni2/Awi-Fous-Tracker/raw/main/dist/AwiFocusTracker-Setup.exe)
+
 - Installs per-user into `%LOCALAPPDATA%\Programs\AwiFocusTracker` (**no administrator rights required**).
 - Optionally enables **Start automatically with Windows**, Start Menu shortcuts, and a Desktop shortcut.
 - Includes a clean uninstaller under **Windows Settings → Apps**.
 
 ### Portable executable
 
-Download standalone **`taskbar-focus.exe`** (`dist/taskbar-focus.exe`), place it in any folder, and run it.
+Download standalone [**`taskbar-focus.exe`**](https://github.com/awaisqarni2/Awi-Fous-Tracker/raw/main/dist/taskbar-focus.exe) (`dist/taskbar-focus.exe`), place it in any folder, and run it.
 
 ### Build from source (Cargo)
 

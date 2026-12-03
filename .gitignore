@@ -1,5 +1,4 @@
 /target
-/dist
 /.build-env
 **/*.rs.bk
 *.pdb
