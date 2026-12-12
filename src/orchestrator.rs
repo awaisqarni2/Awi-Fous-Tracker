@@ -186,9 +186,13 @@ impl Orchestrator {
                 return out;
             }
 
-            Command::Run | Command::Quit | Command::Help | Command::Version | Command::Explain => {
-                return Vec::new()
-            }
+            Command::Run
+            | Command::RunBackground
+            | Command::Dashboard
+            | Command::Quit
+            | Command::Help
+            | Command::Version
+            | Command::Explain => return Vec::new(),
         };
         self.apply(cmd)
     }

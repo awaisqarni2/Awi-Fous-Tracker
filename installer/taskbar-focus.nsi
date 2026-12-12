@@ -35,7 +35,7 @@ Section "Awi Focus Tracker (required)" SecMain
     WriteUninstaller "$INSTDIR\Uninstall.exe"
 
     CreateDirectory "$SMPROGRAMS\Awi Focus Tracker"
-    CreateShortcut "$SMPROGRAMS\Awi Focus Tracker\Awi Focus Tracker.lnk" "$INSTDIR\taskbar-focus.exe"
+    CreateShortcut "$SMPROGRAMS\Awi Focus Tracker\Awi Focus Tracker.lnk" "$INSTDIR\taskbar-focus.exe" "--dashboard"
     CreateShortcut "$SMPROGRAMS\Awi Focus Tracker\Uninstall Awi Focus Tracker.lnk" "$INSTDIR\Uninstall.exe"
 
     WriteRegStr HKCU "Software\AwiFocusTracker" "InstallDir" "$INSTDIR"
@@ -49,11 +49,11 @@ Section "Awi Focus Tracker (required)" SecMain
 SectionEnd
 
 Section "Start automatically with Windows" SecStartup
-    WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "TaskbarFocus" '"$INSTDIR\taskbar-focus.exe"'
+    WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "TaskbarFocus" '"$INSTDIR\taskbar-focus.exe" --background'
 SectionEnd
 
 Section "Desktop shortcut" SecDesktop
-    CreateShortcut "$DESKTOP\Awi Focus Tracker.lnk" "$INSTDIR\taskbar-focus.exe"
+    CreateShortcut "$DESKTOP\Awi Focus Tracker.lnk" "$INSTDIR\taskbar-focus.exe" "--dashboard"
 SectionEnd
 
 Section "Uninstall"

@@ -37,7 +37,9 @@ use windows::core::PCWSTR;
 use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, HANDLE, HWND, LPARAM, WPARAM};
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::System::Threading::CreateMutexW;
-use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, SendMessageW, WM_COPYDATA};
+use windows::Win32::UI::WindowsAndMessaging::{
+    AllowSetForegroundWindow, FindWindowW, GetWindowThreadProcessId, SendMessageW, WM_COPYDATA,
+};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -127,16 +129,26 @@ fn forward_to_running_instance(command: &Command) {
     if hwnd.is_invalid() {
         return;
     }
-    if !command.is_remote_control() {
+    let forwarded = if matches!(command, Command::Run) {
+        &Command::Dashboard
+    } else {
+        command
+    };
+    if !forwarded.is_remote_control() {
         return;
     }
-    let payload = command.encode();
+    let payload = forwarded.encode();
     let cds = COPYDATASTRUCT {
         dwData: 0,
         cbData: payload.len() as u32,
         lpData: payload.as_ptr() as *mut _,
     };
     unsafe {
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid != 0 {
+            let _ = AllowSetForegroundWindow(pid);
+        }
         SendMessageW(
             hwnd,
             WM_COPYDATA,

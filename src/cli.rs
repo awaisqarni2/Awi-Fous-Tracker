@@ -9,8 +9,12 @@ use crate::timer::Mode;
 /// A single instruction, from the command line or from another instance.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Command {
-    /// No arguments: run the app (or surface the existing instance).
+    /// No arguments: run the app and show the Focus Dashboard (or surface it).
     Run,
+    /// Start quietly in the taskbar without opening the Dashboard (used by Windows startup).
+    RunBackground,
+    /// Open or bring the Focus Dashboard window to the front.
+    Dashboard,
     StartFocus,
     StartBreak,
     StartTimer,
@@ -37,6 +41,8 @@ impl Command {
     pub fn encode(&self) -> String {
         match self {
             Command::Run => "run".into(),
+            Command::RunBackground => "background".into(),
+            Command::Dashboard => "dashboard".into(),
             Command::StartFocus => "start".into(),
             Command::StartBreak => "break".into(),
             Command::StartTimer => "timer".into(),
@@ -59,6 +65,8 @@ impl Command {
     pub fn decode(s: &str) -> Option<Command> {
         Some(match s {
             "run" => Command::Run,
+            "background" => Command::RunBackground,
+            "dashboard" => Command::Dashboard,
             "start" => Command::StartFocus,
             "break" => Command::StartBreak,
             "timer" => Command::StartTimer,
@@ -82,7 +90,11 @@ impl Command {
     pub fn is_remote_control(&self) -> bool {
         !matches!(
             self,
-            Command::Run | Command::Help | Command::Version | Command::Explain
+            Command::Run
+                | Command::RunBackground
+                | Command::Help
+                | Command::Version
+                | Command::Explain
         )
     }
 }
@@ -100,6 +112,8 @@ Any command is forwarded to the already-running instance, so these are safe
 to call from scripts and shortcuts.
 
 COMMANDS:
+    --dashboard         Open (or bring to front) the Focus Dashboard window
+    --background        Start quietly in the taskbar without opening the Dashboard
     --start             Start (or restart) a focus session
     --break             Start a break now
     --timer             Start the count-up stopwatch timer
@@ -133,6 +147,8 @@ where
     };
     let arg = first.as_ref();
     let cmd = match arg {
+        "--dashboard" => Command::Dashboard,
+        "--background" => Command::RunBackground,
         "--start" | "--focus" => Command::StartFocus,
         "--break" => Command::StartBreak,
         "--timer" | "--stopwatch" => Command::StartTimer,
@@ -193,6 +209,8 @@ mod tests {
     fn every_command_survives_the_ipc_round_trip() {
         let all = [
             Command::Run,
+            Command::RunBackground,
+            Command::Dashboard,
             Command::StartFocus,
             Command::StartBreak,
             Command::StartTimer,

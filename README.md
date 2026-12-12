@@ -45,7 +45,7 @@ cargo install --path .
 
 ## Quick start
 
-1. Launch **Awi Focus Tracker**. It opens quietly in **Timer** mode as a compact capsule docked inside your Windows taskbar plus a progress ring in the notification area—no popup window interrupts your screen.
+1. Launch **Awi Focus Tracker** from your Desktop or Start Menu shortcut. It docks quietly as a compact capsule in **Timer** mode inside your Windows taskbar plus a progress ring in the notification area, and opens your live **Focus Dashboard** (clicking the shortcut again while running brings the Focus Dashboard right to the front; Windows sign-in auto-start launches silently in the taskbar).
 2. **Click the clock** to start, pause, or resume:
    - **Pure white** numbers mean your Timer or Focus session is actively running.
    - **Muted grey** numbers with pause bars mean it is paused or idle.
@@ -157,6 +157,7 @@ Global shortcuts work from any application and can be changed or disabled in Set
 Commands are forwarded to the running application, so scripts and shortcuts do not create a second instance:
 
 ```powershell
+taskbar-focus --dashboard
 taskbar-focus --timer
 taskbar-focus --start
 taskbar-focus --break

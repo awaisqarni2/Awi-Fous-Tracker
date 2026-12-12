@@ -241,7 +241,9 @@ pub fn run(
             let _ = app.orch.config.save();
         }
 
-        if initial.is_remote_control() {
+        if matches!(initial, Command::Run | Command::Dashboard) {
+            app.open_dashboard();
+        } else if initial.is_remote_control() {
             app.handle_command(&initial);
         }
 
@@ -1037,6 +1039,7 @@ impl App {
         }
         if let Some(h) = self.dashboard_hwnd {
             unsafe {
+                let _ = ShowWindow(h, SW_RESTORE);
                 let _ = SetForegroundWindow(h);
             }
             return;
@@ -1230,6 +1233,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     if let Some(cmd) = Command::decode(text) {
                         if matches!(cmd, Command::Quit) {
                             let _ = DestroyWindow(hwnd);
+                        } else if matches!(cmd, Command::Dashboard | Command::Run) {
+                            app.open_dashboard();
                         } else {
                             app.handle_command(&cmd);
                         }

@@ -19,7 +19,7 @@ pub fn sync(enabled: bool) -> bool {
         let Ok(exe) = std::env::current_exe() else {
             return false;
         };
-        let command = format!("\"{}\"", exe.display());
+        let command = format!("\"{}\" --background", exe.display());
         key.set_string(RUN_VALUE_NAME, &command)
     } else {
         if !is_enabled() {
