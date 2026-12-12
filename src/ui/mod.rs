@@ -7,6 +7,7 @@
 pub mod alert;
 pub mod app;
 pub mod confirm;
+pub mod dashboard;
 pub mod hotkeys;
 pub mod icon;
 pub mod mini;

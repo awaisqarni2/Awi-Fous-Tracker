@@ -81,10 +81,11 @@ The notification-area icons show the current state at a glance:
 Awi Focus Tracker gives you two independent modes in one lightweight app:
 
 1. **Timer (Stopwatch — Default):** Counts up live from `00:00` without muting notifications—ideal for tracking daily work, coding, or meetings.
-2. **Focus Session (Pomodoro + Do Not Disturb):** Runs focus intervals followed by short and long breaks, optionally muting Windows notifications while you focus.
+2. **Focus Session (50/10 Default + Do Not Disturb):** Runs 50-minute focus intervals followed by a 10-minute short break and a 30-minute long break after every 2 focus sessions, optionally muting Windows notifications while you focus. Clicking **Reset** (`↺`) during a break ends the break immediately and returns to Focus ready (`50:00`, idle) until you click to start.
 
 Your tracked work is protected automatically:
 
+- **Today's Focus Dashboard, 7-Day & Monthly Insights:** Active running time from both **Timer** and **Focus** sessions is continuously saved per day into permanent local monthly files (`%APPDATA%\taskbar-focus\history\YYYY-MM.toml`, never in Temp) and pauses automatically whenever the timer pauses, stops, or enters a break. Open the **Dashboard** page in Settings or the standalone **Focus Dashboard** window (**Dashboard...**) to view live Today totals, **7 Days** (each day's focus time, daily average, and weekly total), **Months** (per-month insights and daily activity), and **Storage** (exact disk usage and one-click deletion of old month archives).
 - **Pause-and-preserve on mode switch:** Switching from Timer to Focus (or back) pauses your current session and remembers its exact time until you return or press **Reset**.
 - **Periodic atomic auto-save:** Running Timer and Focus progress is saved atomically every 5 seconds to `session.toml` (as well as immediately on every pause, mode switch, sleep, lock, and shutdown), so even sudden power loss preserves your tracked time.
 - **Auto-pause when away:** When your laptop sleeps, locks (`Win+L`), starts a screensaver, or shuts down/restarts, any running Timer or Focus session pauses automatically without losing time.
@@ -96,6 +97,7 @@ Double-click the tray icon, or right-click the taskbar bar or tray icon and choo
 
 | Page | What it covers |
 | --- | --- |
+| Dashboard | Live **Today's total focus time** (`HH:MM:SS`), **7-day** & **Monthly** insights, local storage size, delete old months, and standalone Dashboard window |
 | Timer | Startup default mode (`Timer` / `Focus`), presets, and interval lengths |
 | Sequence | Pomodoro cycles, strict focus, auto-pause on away, startup, and restart restore |
 | Notifications | Tray toasts, a centre overlay, and a screen flash |
@@ -126,13 +128,14 @@ When a Focus session begins, Awi Focus Tracker enables the same **Do not disturb
 
 ## Presets
 
-Awi Focus Tracker includes three built-in Focus presets:
+Awi Focus Tracker includes four built-in Focus presets (**Focus 50/10** is the default):
 
-| Preset | Focus | Short break | Long break |
-| --- | ---: | ---: | ---: |
-| Pomodoro 25/5 | 25 minutes | 5 minutes | 15 minutes |
-| Deep Work 90/15 | 90 minutes | 15 minutes | 30 minutes |
-| Short 15/3 | 15 minutes | 3 minutes | 10 minutes |
+| Preset | Focus | Short break | Long break | Long break after |
+| --- | ---: | ---: | ---: | ---: |
+| **Focus 50/10** *(default)* | 50 minutes | 10 minutes | 30 minutes | 2 sessions |
+| Pomodoro 25/5 | 25 minutes | 5 minutes | 15 minutes | 4 sessions |
+| Deep Work 90/15 | 90 minutes | 15 minutes | 30 minutes | 2 sessions |
+| Short 15/3 | 15 minutes | 3 minutes | 10 minutes | 4 sessions |
 
 Presets can be edited, duplicated, and selected directly from the context menu.
 
@@ -177,6 +180,7 @@ Local files are stored in `%APPDATA%\taskbar-focus`:
 
 - `config.toml` contains settings and presets in plain text.
 - `session.toml` stores active and paused Timer/Focus snapshots across restarts.
+- `history\YYYY-MM.toml` stores permanent daily focus records grouped by month (never in Temp; old months can be deleted individually from the Dashboard).
 - `activity.log` records application activity locally.
 
 When **Start automatically with Windows** is enabled, it writes a single per-user `TaskbarFocus` entry under `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`.

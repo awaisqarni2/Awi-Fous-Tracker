@@ -546,6 +546,15 @@ impl Timer {
             },
 
             Cmd::Reset => match self.state.clone() {
+                State::Running { phase, .. } | State::Paused { phase, .. } if phase.is_break() => {
+                    self.mode = Mode::Focus;
+                    self.state = State::Idle;
+                    out.push(Effect::Ended {
+                        phase,
+                        completed: false,
+                    });
+                    out.push(Effect::WentIdle);
+                }
                 State::Running { phase, total, .. } => {
                     self.state = State::Running {
                         phase,
@@ -867,5 +876,46 @@ mod tests {
         t.update(Cmd::SetMode(Mode::Timer), &p);
         assert_eq!(t.update(Cmd::Toggle, &p), vec![Effect::TimerStarted]);
         assert!(t.state().is_stopwatch());
+    }
+
+    #[test]
+    fn reset_during_break_returns_to_idle_focus_without_starting() {
+        let p = plan();
+        let mut t = Timer::new();
+
+        t.update(Cmd::Start(Phase::ShortBreak), &p);
+        let fx = t.update(Cmd::Reset, &p);
+        assert_eq!(
+            fx,
+            vec![
+                Effect::Ended {
+                    phase: Phase::ShortBreak,
+                    completed: false,
+                },
+                Effect::WentIdle,
+            ]
+        );
+        assert_eq!(t.mode(), Mode::Focus);
+        assert_eq!(*t.state(), State::Idle);
+
+        t.update(Cmd::Start(Phase::LongBreak), &p);
+        t.update(Cmd::Pause, &p);
+        let fx = t.update(Cmd::Reset, &p);
+        assert_eq!(
+            fx,
+            vec![
+                Effect::Ended {
+                    phase: Phase::LongBreak,
+                    completed: false,
+                },
+                Effect::WentIdle,
+            ]
+        );
+        assert_eq!(t.mode(), Mode::Focus);
+        assert_eq!(*t.state(), State::Idle);
+
+        assert_eq!(t.update(Cmd::Toggle, &p), vec![Effect::Started(Phase::Focus)]);
+        assert_eq!(t.state().phase(), Some(Phase::Focus));
+        assert!(t.state().is_running());
     }
 }

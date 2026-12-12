@@ -26,7 +26,7 @@ use windows::Win32::Graphics::Gdi::{
     TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::SystemServices::{SS_ENDELLIPSIS, SS_ETCHEDHORZ};
+use windows::Win32::System::SystemServices::{SS_ENDELLIPSIS, SS_ETCHEDHORZ, SS_RIGHT};
 use windows::Win32::UI::Controls::{
     SetScrollInfo, BST_CHECKED, DRAWITEMSTRUCT, EM_SETCUEBANNER, ODS_SELECTED, TOOLTIPS_CLASSW,
     TTF_IDISHWND, TTF_SUBCLASS, TTM_ADDTOOLW, TTM_SETMAXTIPWIDTH, TTS_ALWAYSTIP, TTTOOLINFOW,
@@ -38,6 +38,8 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use crate::config::{
     Config, DefaultMode, LengthPreset, PillSize, Preset, TaskbarDock, WakePolicy,
 };
+use crate::stats::{format_bytes, format_compact_duration, format_hms, month_label};
+use crate::timer::{Mode, Phase, State as TimerState};
 use crate::ui::app::App;
 use crate::ui::wide;
 
@@ -107,8 +109,26 @@ const ID_HK_SKIP: usize = 162;
 const ID_HK_RESET: usize = 163;
 const ID_HK_SWITCH_MODE: usize = 164;
 
+const ID_DASH_TOTAL: usize = 200;
+const ID_DASH_STATUS: usize = 201;
+const ID_DASH_FOCUS: usize = 202;
+const ID_DASH_TIMER: usize = 203;
+const ID_DASH_SESSIONS: usize = 204;
+const ID_DASH_CURRENT: usize = 205;
+const ID_DASH_OPEN_WINDOW: usize = 206;
+const ID_DASH_TOGGLE: usize = 207;
+const ID_DASH_RESET_TODAY: usize = 208;
+const ID_DASH_WEEK_TOTAL: usize = 209;
+const ID_DASH_WEEK_AVG: usize = 210;
+const ID_DASH_WEEK_DAYS: usize = 211;
+const ID_DASH_MONTH: usize = 212;
+const ID_DASH_MONTH_SUMMARY: usize = 213;
+const ID_DASH_STORAGE: usize = 214;
+const ID_DASH_DELETE_MONTH: usize = 215;
+
 /// The pages, in the order they appear in the navigation list.
-const PAGES: [&str; 7] = [
+const PAGES: [&str; 8] = [
+    "Dashboard",
     "Timer",
     "Sequence",
     "Notifications",
@@ -118,13 +138,14 @@ const PAGES: [&str; 7] = [
     "Hotkeys",
 ];
 
-const PAGE_TIMER: usize = 0;
-const PAGE_SEQUENCE: usize = 1;
-const PAGE_NOTIFICATIONS: usize = 2;
-const PAGE_DND: usize = 3;
-const PAGE_SOUNDS: usize = 4;
-const PAGE_WINDOW: usize = 5;
-const PAGE_HOTKEYS: usize = 6;
+const PAGE_DASHBOARD: usize = 0;
+const PAGE_TIMER: usize = 1;
+const PAGE_SEQUENCE: usize = 2;
+const PAGE_NOTIFICATIONS: usize = 3;
+const PAGE_DND: usize = 4;
+const PAGE_SOUNDS: usize = 5;
+const PAGE_WINDOW: usize = 6;
+const PAGE_HOTKEYS: usize = 7;
 
 /// The surfaces the window paints for itself.
 ///
@@ -137,6 +158,7 @@ const PAGE_BG: u32 = 0x00F7F7F7;
 const CARD_BG: u32 = 0x00FFFFFF;
 const CARD_EDGE: u32 = 0x00E3E3E3;
 const NAV_SELECTED: u32 = 0x00E8E8E8;
+const LIVE_TEXT: u32 = 0x00498E1E;
 
 const CLIENT_W: i32 = 660;
 const CLIENT_H: i32 = 496;
@@ -161,10 +183,10 @@ const CARD_Y: i32 = 11;
 const ICON_W: i32 = 30;
 const H: i32 = 22;
 
-/// The icon for each page, in the same order as [`PAGES`]: stopwatch, repeat,
-/// bell, moon, speaker, monitor, keyboard.
-const PAGE_ICONS: [&str; 7] = [
-    "\u{E916}", "\u{E8EE}", "\u{EA8F}", "\u{E708}", "\u{E767}", "\u{E7F4}", "\u{E765}",
+/// The icon for each page, in the same order as [`PAGES`]: diagnostic chart,
+/// stopwatch, repeat, bell, moon, speaker, monitor, keyboard.
+const PAGE_ICONS: [&str; 8] = [
+    "\u{E9D9}", "\u{E916}", "\u{E8EE}", "\u{EA8F}", "\u{E708}", "\u{E767}", "\u{E7F4}", "\u{E765}",
 ];
 
 /// What a row in the settings pane looks like, which decides how it is laid
@@ -178,6 +200,12 @@ enum Kind {
     /// A caption on the left of its card and an edit box or drop-down on the
     /// right.
     Field,
+    /// A tall summary card showing a hero live readout and status line.
+    HeroStat,
+    /// A read-only metric card with a caption on the left and a bold value on the right.
+    Metric,
+    /// A card with a caption on the left and an action button on the right.
+    Action,
     /// A grey paragraph explaining a whole group. Not on a card.
     Note,
 }
@@ -195,6 +223,8 @@ mod paint_as {
     pub const PAGE_GREY: isize = 3;
     /// Secondary text on the window background, outside the pane.
     pub const WINDOW_GREY: isize = 4;
+    /// Live active status text on a card.
+    pub const CARD_LIVE: isize = 5;
 }
 
 /// One row of the settings pane.
@@ -236,6 +266,7 @@ struct State {
     font: HFONT,
     bold: HFONT,
     title: HFONT,
+    hero: HFONT,
     /// Segoe UI Emoji, for the glyph at the left of every card and page.
     icons: HFONT,
     tooltip: HWND,
@@ -260,10 +291,21 @@ struct State {
     /// Presets as currently edited, so switching the combo keeps changes.
     presets: Vec<Preset>,
     current: usize,
+    /// Cached formatted dashboard snapshot so unchanged ticks skip repaints.
+    last_dash_key: String,
+    last_dash_live: Option<bool>,
+    /// Stored month keys (`YYYY-MM`, newest-first) mirrored into `ID_DASH_MONTH`.
+    dash_months: Vec<String>,
+    selected_month: String,
 }
 
-/// Open the settings window. Returns its handle, or `None` if creation failed.
+/// Open the settings window on the Dashboard page. Returns its handle, or `None` if creation failed.
 pub fn open(owner: HWND, app: *mut App) -> Option<HWND> {
+    open_page(owner, app, PAGE_DASHBOARD)
+}
+
+/// Open the settings window on a chosen initial page.
+pub fn open_page(owner: HWND, app: *mut App, initial_page: usize) -> Option<HWND> {
     unsafe {
         let instance = GetModuleHandleW(None).ok()?;
 
@@ -336,13 +378,20 @@ pub fn open(owner: HWND, app: *mut App) -> Option<HWND> {
             .position(|p| p.name == config.preset().name)
             .unwrap_or(0);
 
-        let (font, bold, title_font, icon_font) = gui_fonts();
+        let dash_months = (*app).orch.available_months();
+        let selected_month = dash_months
+            .first()
+            .cloned()
+            .unwrap_or_else(|| (*app).orch.stats.current_month());
+
+        let (font, bold, title_font, hero_font, icon_font) = gui_fonts();
         let accent = COLORREF(GetSysColor(COLOR_HIGHLIGHT));
         let ptr = Box::into_raw(Box::new(State {
             app,
             font,
             bold,
             title: title_font,
+            hero: hero_font,
             icons: icon_font,
             tooltip: make_tooltip(hwnd),
             pane,
@@ -356,11 +405,15 @@ pub fn open(owner: HWND, app: *mut App) -> Option<HWND> {
             accent_pen: CreatePen(PS_SOLID, 1, accent),
             items: Vec::new(),
             cards: Vec::new(),
-            page: 0,
+            page: initial_page.min(PAGES.len() - 1),
             scroll: 0,
             content_h: 0,
             presets,
             current,
+            last_dash_key: String::new(),
+            last_dash_live: None,
+            dash_months,
+            selected_month,
         }));
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, ptr as isize);
         SetWindowLongPtrW(pane, GWLP_USERDATA, ptr as isize);
@@ -377,8 +430,8 @@ pub fn open(owner: HWND, app: *mut App) -> Option<HWND> {
 }
 
 /// The standard UI font, a bold variant for section captions, a larger one for
-/// the page title, and the system icon font.
-fn gui_fonts() -> (HFONT, HFONT, HFONT, HFONT) {
+/// the page title, a hero clock font, and the system icon font.
+fn gui_fonts() -> (HFONT, HFONT, HFONT, HFONT, HFONT) {
     unsafe {
         let mut ncm = NONCLIENTMETRICSW {
             cbSize: std::mem::size_of::<NONCLIENTMETRICSW>() as u32,
@@ -401,6 +454,9 @@ fn gui_fonts() -> (HFONT, HFONT, HFONT, HFONT) {
         let mut title_lf = lf;
         title_lf.lfWeight = 600;
         title_lf.lfHeight = title_lf.lfHeight * 3 / 2;
+        let mut hero_lf = lf;
+        hero_lf.lfWeight = 700;
+        hero_lf.lfHeight = hero_lf.lfHeight * 5 / 2;
         let mut icon_lf = lf;
         icon_lf.lfWeight = 400;
         icon_lf.lfHeight = icon_lf.lfHeight * 7 / 5;
@@ -408,6 +464,7 @@ fn gui_fonts() -> (HFONT, HFONT, HFONT, HFONT) {
             CreateFontIndirectW(&lf),
             CreateFontIndirectW(&bold_lf),
             CreateFontIndirectW(&title_lf),
+            CreateFontIndirectW(&hero_lf),
             icon_font(&icon_lf),
         )
     }
@@ -563,6 +620,7 @@ struct Rows {
     pane: HWND,
     font: HFONT,
     bold: HFONT,
+    hero: HFONT,
     tooltip: HWND,
     page: usize,
     section: usize,
@@ -738,7 +796,115 @@ impl Rows {
         self.push(Kind::Field, h, c, d, icon, 0, 200, 0, label, desc, help);
     }
 
+    unsafe fn hero_stat(
+        &mut self,
+        icon: &'static str,
+        value_id: usize,
+        status_id: usize,
+        label: &str,
+        value: &str,
+        status: &str,
+    ) {
+        let c = self.caption(label);
+        let v = ctl(
+            self.pane,
+            WC_STATICW,
+            value,
+            WINDOW_STYLE(0),
+            0,
+            0,
+            ITEM_W,
+            34,
+            value_id,
+            self.hero,
+        );
+        painted_as(v, paint_as::CARD);
+        let s = ctl(
+            self.pane,
+            WC_STATICW,
+            status,
+            WINDOW_STYLE(SS_ENDELLIPSIS.0),
+            0,
+            0,
+            ITEM_W,
+            18,
+            status_id,
+            self.font,
+        );
+        painted_as(s, paint_as::CARD_GREY);
+        self.push(
+            Kind::HeroStat,
+            v,
+            c,
+            s,
+            icon,
+            0,
+            34,
+            0,
+            label,
+            status,
+            "Continuously adds active Focus and Timer time for today, pausing automatically when stopped.",
+        );
+    }
+
+    unsafe fn metric(
+        &mut self,
+        icon: &'static str,
+        id: usize,
+        label: &str,
+        value: &str,
+        desc: &str,
+    ) {
+        let c = self.caption(label);
+        let v = ctl(
+            self.pane,
+            WC_STATICW,
+            value,
+            WINDOW_STYLE(SS_RIGHT.0 | SS_ENDELLIPSIS.0),
+            0,
+            0,
+            120,
+            H,
+            id,
+            self.bold,
+        );
+        painted_as(v, paint_as::CARD);
+        let d = self.description(desc);
+        self.push(Kind::Metric, v, c, d, icon, 0, H, 0, label, desc, value);
+    }
+
+    unsafe fn action(
+        &mut self,
+        icon: &'static str,
+        id: usize,
+        label: &str,
+        button_text: &str,
+        desc: &str,
+        help: &str,
+    ) {
+        let c = self.caption(label);
+        let btn = ctl(
+            self.pane,
+            WC_BUTTONW,
+            button_text,
+            WINDOW_STYLE(WS_TABSTOP.0),
+            0,
+            0,
+            156,
+            26,
+            id,
+            self.font,
+        );
+        tip(self.tooltip, btn, help);
+        let d = self.description(desc);
+        self.push(Kind::Action, btn, c, d, icon, 0, 26, 0, label, desc, help);
+    }
+
     unsafe fn note(&mut self, text: &str, lines: i32) {
+        self.note_id(0, text, lines);
+    }
+
+    unsafe fn note_id(&mut self, id: usize, text: &str, lines: i32) {
         let h = ctl(
             self.pane,
             WC_STATICW,
@@ -748,7 +914,7 @@ impl Rows {
             0,
             ITEM_W,
             15 * lines,
-            0,
+            id,
             self.font,
         );
         painted_as(h, paint_as::PAGE_GREY);
@@ -911,12 +1077,12 @@ unsafe fn build(hwnd: HWND, st: &mut State, cfg: &Config) {
             Some(LPARAM(t.as_pcwstr().0 as isize)),
         );
     }
-    SendMessageW(nav, LB_SETCURSEL, Some(WPARAM(0)), None);
+    SendMessageW(nav, LB_SETCURSEL, Some(WPARAM(st.page)), None);
 
     let title = ctl(
         hwnd,
         WC_STATICW,
-        PAGES[0],
+        PAGES[st.page],
         WINDOW_STYLE(WS_VISIBLE.0),
         CONTENT_X + 34,
         PAD + 2,
@@ -1013,6 +1179,7 @@ unsafe fn build(hwnd: HWND, st: &mut State, cfg: &Config) {
         pane: st.pane,
         font: st.font,
         bold: st.bold,
+        hero: st.hero,
         tooltip: st.tooltip,
         page: 0,
         section: 0,
@@ -1025,6 +1192,138 @@ unsafe fn build(hwnd: HWND, st: &mut State, cfg: &Config) {
 unsafe fn build_rows(r: &mut Rows, st: &State, cfg: &Config) {
     let p = st.presets[st.current.min(st.presets.len() - 1)].clone();
     let names: Vec<&str> = st.presets.iter().map(|p| p.name.as_str()).collect();
+    let app = &*st.app;
+
+    r.header(PAGE_DASHBOARD, "Today's focus dashboard");
+    r.hero_stat(
+        "\u{E9D9}",
+        ID_DASH_TOTAL,
+        ID_DASH_STATUS,
+        &format!("Today's total focus time ({})", app.orch.today_date_label()),
+        &format_hms(app.orch.today_total_focus()),
+        "Paused — start Timer or Focus to add time",
+    );
+
+    r.header(PAGE_DASHBOARD, "Today's breakdown");
+    r.metric(
+        "\u{E916}",
+        ID_DASH_FOCUS,
+        "Focus sessions time",
+        &format_hms(app.orch.today_focus_only()),
+        "Active focus intervals accumulated today (breaks excluded).",
+    );
+    r.metric(
+        "\u{E823}",
+        ID_DASH_TIMER,
+        "Timer (Stopwatch) time",
+        &format_hms(app.orch.today_timer_only()),
+        "Active stopwatch time accumulated today.",
+    );
+    r.metric(
+        "\u{E73E}",
+        ID_DASH_SESSIONS,
+        "Completed focus sessions",
+        &format!("{} completed today", app.orch.today_completed_sessions()),
+        "Focus intervals finished to completion today.",
+    );
+    r.metric(
+        "\u{E946}",
+        ID_DASH_CURRENT,
+        "Current status",
+        &app.orch.tooltip(),
+        "Updates live while Timer or Focus is running; pauses automatically when stopped.",
+    );
+
+    let week = app.orch.week_insights();
+    let month_labels: Vec<String> = st.dash_months.iter().map(|m| month_label(m)).collect();
+    let month_refs: Vec<&str> = month_labels.iter().map(String::as_str).collect();
+    let mi = app.orch.month_insights(&st.selected_month);
+    let storage = app.orch.storage_summary();
+
+    r.header(PAGE_DASHBOARD, "Recent 7 days (week) insights");
+    r.metric(
+        "\u{E787}",
+        ID_DASH_WEEK_TOTAL,
+        "7-day total focus time",
+        &format_hms(std::time::Duration::from_secs(week.total_secs)),
+        "Combined Focus and Timer time over the last 7 local calendar days.",
+    );
+    r.metric(
+        "\u{E9D2}",
+        ID_DASH_WEEK_AVG,
+        "7-day daily average",
+        &format_hms(std::time::Duration::from_secs(week.avg_secs)),
+        "Average daily focus time across the last 7 days.",
+    );
+    r.note_id(ID_DASH_WEEK_DAYS, &format_week_days_line(&week), 2);
+
+    r.header(PAGE_DASHBOARD, "Monthly insights & local storage");
+    r.combo(
+        "\u{E787}",
+        ID_DASH_MONTH,
+        "Month",
+        &month_refs,
+        0,
+        "Inspect any saved month or select an older month to delete.",
+        "Switch between permanently saved monthly focus archives.",
+    );
+    r.metric(
+        "\u{E9D9}",
+        ID_DASH_MONTH_SUMMARY,
+        "Selected month",
+        &format_month_summary(&mi),
+        "Total time, active-day average, and active days for the chosen month.",
+    );
+    r.metric(
+        "\u{EDA2}",
+        ID_DASH_STORAGE,
+        "Local records storage",
+        &format!(
+            "{} ({} {})",
+            format_bytes(storage.total_bytes),
+            storage.month_count,
+            if storage.month_count == 1 {
+                "month"
+            } else {
+                "months"
+            }
+        ),
+        "Saved permanently in %APPDATA%\\taskbar-focus\\history (not in Temp).",
+    );
+    r.action(
+        "\u{E74D}",
+        ID_DASH_DELETE_MONTH,
+        "Delete selected old month",
+        "Delete Month",
+        "Select any older month above to permanently delete its stored file.",
+        "Removes the selected old month's file from disk. The active current month is protected.",
+    );
+
+    r.header(PAGE_DASHBOARD, "Dashboard actions");
+    r.action(
+        "\u{E8A7}",
+        ID_DASH_OPEN_WINDOW,
+        "Separate Dashboard window",
+        "Open Dashboard",
+        "Open today's live focus total in its own compact window.",
+        "Opens a standalone Focus Dashboard window that updates live while you work.",
+    );
+    r.action(
+        "\u{E768}",
+        ID_DASH_TOGGLE,
+        "Quick timer control",
+        "Start / Pause",
+        "Start, pause, or resume your active Timer or Focus session.",
+        "Toggles the current Timer or Focus session without leaving Settings.",
+    );
+    r.action(
+        "\u{E72C}",
+        ID_DASH_RESET_TODAY,
+        "Reset today's total",
+        "Reset Today",
+        "Clear today's tracked focus time back to 00:00:00.",
+        "Resets today's total focus counter after confirmation. Past daily history is kept.",
+    );
 
     r.header(PAGE_TIMER, "Startup mode");
     r.combo(
@@ -1091,7 +1390,7 @@ unsafe fn build_rows(r: &mut Rows, st: &State, cfg: &Config) {
         ID_SESSIONS,
         "Sessions per long break",
         &p.sessions_before_long_break.to_string(),
-        "4 is the classic Pomodoro cadence.",
+        "2 is the default cadence (long break after every 2 focus sessions).",
         "How many focus sessions to complete before earning a long break.",
     );
 
@@ -1605,6 +1904,50 @@ unsafe fn place(it: &Item, y: i32) -> (i32, Option<RECT>) {
             let bottom = inner + CARD_Y;
             (bottom + 6, Some(card(y, bottom)))
         }
+        Kind::HeroStat => {
+            let mut inner = y + CARD_Y;
+            show(it.caption, inner_x, inner, inner_w, 18);
+            inner += 20;
+            show(it.hwnd, inner_x, inner, inner_w, it.ctl_h);
+            inner += it.ctl_h + 4;
+            if !it.desc.is_invalid() {
+                show(it.desc, inner_x, inner, inner_w, 18);
+                inner += 18;
+            }
+            let bottom = inner + CARD_Y;
+            (bottom + 6, Some(card(y, bottom)))
+        }
+        Kind::Metric => {
+            let mut inner = y + CARD_Y;
+            show(it.caption, inner_x, inner + 2, CAP_W + 24, H);
+            show(
+                it.hwnd,
+                inner_x + CAP_W + 28,
+                inner + 2,
+                inner_w - CAP_W - 28,
+                H,
+            );
+            inner += H;
+            if !it.desc.is_invalid() {
+                show(it.desc, inner_x, inner + 4, inner_w, 16);
+                inner += 20;
+            }
+            let bottom = inner + CARD_Y;
+            (bottom + 6, Some(card(y, bottom)))
+        }
+        Kind::Action => {
+            let mut inner = y + CARD_Y;
+            let btn_w = 148;
+            show(it.caption, inner_x, inner + 4, inner_w - btn_w - 10, H);
+            show(it.hwnd, inner_x + inner_w - btn_w, inner, btn_w, it.ctl_h);
+            inner += it.ctl_h;
+            if !it.desc.is_invalid() {
+                show(it.desc, inner_x, inner + 4, inner_w, 16);
+                inner += 20;
+            }
+            let bottom = inner + CARD_Y;
+            (bottom + 6, Some(card(y, bottom)))
+        }
         Kind::Note => {
             let x = left + CARD_X;
             show(it.hwnd, x, y + 2, ITEM_W - x - CARD_X, 15 * it.lines);
@@ -1767,19 +2110,183 @@ unsafe fn paint_nav_item(st: &State, dis: &DRAWITEMSTRUCT) {
     SelectObject(dis.hDC, old_font);
 }
 
-/// Update the live status line. Called from the app on every tick.
+/// Update the live status line and Dashboard counters. Called from the app on every tick.
 pub fn refresh_status(hwnd: HWND) {
     unsafe {
         let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut State;
         if ptr.is_null() {
             return;
         }
-        let app = &*(*ptr).app;
+        let st = &mut *ptr;
+        let app = &*st.app;
+        let total = format_hms(app.orch.today_total_focus());
         let dnd = app.orch.dnd_status();
-        let text = format!("{}   \u{2022}   {}", app.orch.tooltip(), dnd);
+        let text = format!(
+            "{}   \u{2022}   Today: {}   \u{2022}   {}",
+            app.orch.tooltip(),
+            total,
+            dnd
+        );
         if let Ok(h) = GetDlgItem(Some(hwnd), ID_STATUS as i32) {
             let w = wide(&text);
             let _ = SetWindowTextW(h, w.as_pcwstr());
+        }
+        refresh_dashboard(st);
+    }
+}
+
+fn format_week_days_line(week: &crate::stats::WeekInsights) -> String {
+    week.days
+        .iter()
+        .map(|d| format!("{} {}", d.weekday, format_compact_duration(d.total_secs)))
+        .collect::<Vec<_>>()
+        .join("  \u{00B7}  ")
+}
+
+fn format_month_summary(mi: &crate::stats::MonthInsights) -> String {
+    format!(
+        "{}  \u{00B7}  Avg {}/d ({}d)",
+        format_hms(std::time::Duration::from_secs(mi.total_secs)),
+        format_compact_duration(mi.avg_active_day_secs),
+        mi.active_days
+    )
+}
+
+unsafe fn sync_dash_month_combo(st: &mut State, months: Vec<String>) {
+    if st.dash_months == months {
+        return;
+    }
+    st.dash_months = months;
+    if !st.dash_months.contains(&st.selected_month) {
+        st.selected_month = st
+            .dash_months
+            .first()
+            .cloned()
+            .unwrap_or_else(|| (*st.app).orch.stats.current_month());
+    }
+    if let Ok(h) = GetDlgItem(Some(st.pane), ID_DASH_MONTH as i32) {
+        SendMessageW(h, CB_RESETCONTENT, None, None);
+        for ym in &st.dash_months {
+            let t = wide(&month_label(ym));
+            SendMessageW(
+                h,
+                CB_ADDSTRING,
+                None,
+                Some(LPARAM(t.as_pcwstr().0 as isize)),
+            );
+        }
+        let sel = st
+            .dash_months
+            .iter()
+            .position(|m| m == &st.selected_month)
+            .unwrap_or(0);
+        SendMessageW(h, CB_SETCURSEL, Some(WPARAM(sel)), None);
+    }
+}
+
+unsafe fn refresh_dashboard(st: &mut State) {
+    let available = (*st.app).orch.available_months();
+    sync_dash_month_combo(st, available);
+
+    let app = &*st.app;
+    let orch = &app.orch;
+    let total = format_hms(orch.today_total_focus());
+    let focus_only = format_hms(orch.today_focus_only());
+    let timer_only = format_hms(orch.today_timer_only());
+    let sessions = format!("{} completed today", orch.today_completed_sessions());
+    let current = orch.tooltip();
+    let live = orch.is_counting_focus_time();
+
+    let week = orch.week_insights();
+    let week_total = format_hms(std::time::Duration::from_secs(week.total_secs));
+    let week_avg = format_hms(std::time::Duration::from_secs(week.avg_secs));
+    let week_days = format_week_days_line(&week);
+
+    let mi = orch.month_insights(&st.selected_month);
+    let month_summary = format_month_summary(&mi);
+    let can_delete_month = !mi.is_current_month;
+
+    let storage = orch.storage_summary();
+    let storage_text = format!(
+        "{} ({} {})",
+        format_bytes(storage.total_bytes),
+        storage.month_count,
+        if storage.month_count == 1 {
+            "month"
+        } else {
+            "months"
+        }
+    );
+
+    let status_line = match orch.timer.state() {
+        TimerState::Running {
+            phase: Phase::Focus,
+            ..
+        } => "\u{25CF} Live — adding time from active Focus session",
+        TimerState::StopwatchRunning { .. } => "\u{25CF} Live — adding time from active Timer",
+        TimerState::Running { .. } => "\u{23F8} Paused — break in progress (focus total paused)",
+        TimerState::Paused { .. } | TimerState::StopwatchPaused { .. } => {
+            "\u{23F8} Paused — timer is paused"
+        }
+        TimerState::Idle => "\u{23F8} Paused — start Timer or Focus to add time",
+    };
+
+    let toggle_label = match (
+        orch.timer.state().is_active(),
+        orch.timer.state().is_running(),
+        orch.timer.mode(),
+    ) {
+        (false, _, Mode::Timer) => "Start Timer",
+        (false, _, Mode::Focus) => "Start Focus",
+        (true, true, _) => "Pause",
+        (true, false, _) => "Resume",
+    };
+
+    let key = format!(
+        "{total}|{focus_only}|{timer_only}|{sessions}|{current}|{status_line}|{toggle_label}|{week_total}|{week_avg}|{week_days}|{}|{month_summary}|{storage_text}|{can_delete_month}",
+        st.selected_month
+    );
+    if st.last_dash_key == key && st.last_dash_live == Some(live) {
+        return;
+    }
+    st.last_dash_key = key;
+
+    for (id, val) in [
+        (ID_DASH_TOTAL, total.as_str()),
+        (ID_DASH_STATUS, status_line),
+        (ID_DASH_FOCUS, focus_only.as_str()),
+        (ID_DASH_TIMER, timer_only.as_str()),
+        (ID_DASH_SESSIONS, sessions.as_str()),
+        (ID_DASH_CURRENT, current.as_str()),
+        (ID_DASH_TOGGLE, toggle_label),
+        (ID_DASH_WEEK_TOTAL, week_total.as_str()),
+        (ID_DASH_WEEK_AVG, week_avg.as_str()),
+        (ID_DASH_WEEK_DAYS, week_days.as_str()),
+        (ID_DASH_MONTH_SUMMARY, month_summary.as_str()),
+        (ID_DASH_STORAGE, storage_text.as_str()),
+    ] {
+        if let Ok(h) = GetDlgItem(Some(st.pane), id as i32) {
+            let w = wide(val);
+            let _ = SetWindowTextW(h, w.as_pcwstr());
+        }
+    }
+
+    if let Ok(h) = GetDlgItem(Some(st.pane), ID_DASH_DELETE_MONTH as i32) {
+        let _ = EnableWindow(h, can_delete_month);
+    }
+
+    if st.last_dash_live != Some(live) {
+        st.last_dash_live = Some(live);
+        if let Ok(h) = GetDlgItem(Some(st.pane), ID_DASH_STATUS as i32) {
+            painted_as(
+                h,
+                if live {
+                    paint_as::CARD_LIVE
+                } else {
+                    paint_as::CARD_GREY
+                },
+            );
+            let _ = InvalidateRect(Some(h), None, true);
         }
     }
 }
@@ -2123,22 +2630,21 @@ unsafe fn paint_static(st: &State, in_pane: bool, wparam: WPARAM, lparam: LPARAM
     let child = HWND(lparam.0 as *mut _);
     let how = GetWindowLongPtrW(child, GWLP_USERDATA);
     let hdc = HDC(wparam.0 as *mut _);
-    let grey = matches!(
+    let color = if how == paint_as::CARD_LIVE {
+        COLORREF(LIVE_TEXT)
+    } else if matches!(
         how,
         paint_as::CARD_GREY | paint_as::PAGE_GREY | paint_as::WINDOW_GREY
-    );
-    SetTextColor(
-        hdc,
-        COLORREF(GetSysColor(if grey {
-            COLOR_GRAYTEXT
-        } else {
-            COLOR_WINDOWTEXT
-        })),
-    );
+    ) {
+        COLORREF(GetSysColor(COLOR_GRAYTEXT))
+    } else {
+        COLORREF(GetSysColor(COLOR_WINDOWTEXT))
+    };
+    SetTextColor(hdc, color);
     SetBkMode(hdc, TRANSPARENT);
     let brush = match how {
         paint_as::PAGE | paint_as::PAGE_GREY => st.page_bg,
-        paint_as::CARD | paint_as::CARD_GREY if in_pane => st.card,
+        paint_as::CARD | paint_as::CARD_GREY | paint_as::CARD_LIVE if in_pane => st.card,
         _ if in_pane => st.page_bg,
         _ => GetSysColorBrush(COLOR_WINDOW),
     };
@@ -2294,6 +2800,57 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     restore_defaults(st);
                     sync_dependencies(st.pane);
                 }
+                (ID_DASH_OPEN_WINDOW, BN_CLICKED) => {
+                    (*st.app).open_dashboard();
+                }
+                (ID_DASH_TOGGLE, BN_CLICKED) => {
+                    (*st.app).mini_clicked();
+                }
+                (ID_DASH_RESET_TODAY, BN_CLICKED) => {
+                    let msg = wide("Reset today's total focus time back to 00:00:00?");
+                    let cap = wide("Reset Today's Focus Time");
+                    if MessageBoxW(
+                        Some(hwnd),
+                        msg.as_pcwstr(),
+                        cap.as_pcwstr(),
+                        MB_YESNO | MB_ICONQUESTION,
+                    ) == IDYES
+                    {
+                        (*st.app).reset_today_stats();
+                    }
+                }
+                (ID_DASH_MONTH, CBN_SELCHANGE) => {
+                    let idx = combo_index(st.pane, ID_DASH_MONTH);
+                    if let Some(m) = st.dash_months.get(idx).cloned() {
+                        st.selected_month = m;
+                        st.last_dash_key.clear();
+                        refresh_dashboard(st);
+                    }
+                }
+                (ID_DASH_DELETE_MONTH, BN_CLICKED) => {
+                    let mi = (*st.app).orch.month_insights(&st.selected_month);
+                    if !mi.is_current_month {
+                        let msg = wide(&format!(
+                            "Permanently delete all saved focus records for {} ({}, {})?\n\nThis removes {}.toml from disk and cannot be undone.",
+                            mi.label,
+                            format_hms(std::time::Duration::from_secs(mi.total_secs)),
+                            format_bytes(mi.storage_bytes),
+                            mi.month
+                        ));
+                        let cap = wide("Delete Monthly Focus Records");
+                        if MessageBoxW(
+                            Some(hwnd),
+                            msg.as_pcwstr(),
+                            cap.as_pcwstr(),
+                            MB_YESNO | MB_ICONWARNING,
+                        ) == IDYES
+                        {
+                            let _ = (*st.app).delete_month_stats(&mi.month);
+                            st.last_dash_key.clear();
+                            refresh_dashboard(st);
+                        }
+                    }
+                }
                 (
                     ID_SEQUENCE | ID_NOTIFY | ID_ALERT_OVERLAY | ID_ALERT_FLASH | ID_DND | ID_MUTE
                     | ID_MINI | ID_FIT_TASKBAR | ID_HOTKEYS | ID_S_FS | ID_S_FE | ID_S_BS | ID_S_BE,
@@ -2335,6 +2892,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             let _ = DeleteObject(st.font.into());
             let _ = DeleteObject(st.bold.into());
             let _ = DeleteObject(st.title.into());
+            let _ = DeleteObject(st.hero.into());
             let _ = DeleteObject(st.icons.into());
             let _ = DeleteObject(st.sidebar.into());
             let _ = DeleteObject(st.page_bg.into());

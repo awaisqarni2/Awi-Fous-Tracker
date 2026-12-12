@@ -11,6 +11,7 @@ use crate::config::{Config, WakePolicy};
 use crate::os::dnd::worker::DndWorker;
 use crate::os::dnd::DndOutcome;
 use crate::session;
+use crate::stats::{DailyStats, MonthInsights, StorageSummary, WeekInsights};
 use crate::timer::{Cmd, Effect, Mode, Phase, State, Timer};
 use std::time::{Duration, Instant};
 
@@ -45,6 +46,7 @@ pub enum UiEvent {
 pub struct Orchestrator {
     pub config: Config,
     pub timer: Timer,
+    pub stats: DailyStats,
     clock: Clock,
     dnd: DndWorker,
     /// Last DND outcome, for display in the tray menu.
@@ -89,10 +91,11 @@ const SESSION_SAVE_TICKS: u32 = 10;
 const DND_ENGAGE_GRACE: Duration = Duration::from_secs(2);
 
 impl Orchestrator {
-    pub fn new(config: Config, timer: Timer, dnd: DndWorker) -> Self {
+    pub fn new(config: Config, timer: Timer, stats: DailyStats, dnd: DndWorker) -> Self {
         Orchestrator {
             config,
             timer,
+            stats,
             clock: Clock::new(),
             dnd,
             dnd_note: None,
@@ -194,6 +197,12 @@ impl Orchestrator {
     pub fn tick(&mut self) -> Vec<UiEvent> {
         let elapsed = self.clock.tick(self.config.behavior.wake_policy);
         let mut out = Vec::new();
+        let today = crate::stats::today_date();
+
+        if self.stats.rollover_to(&today) {
+            self.stats.save();
+            out.push(UiEvent::Refresh);
+        }
 
         if self.dnd_poll_in == 0 {
             self.poll_dnd();
@@ -217,18 +226,99 @@ impl Orchestrator {
         }
 
         if !elapsed.delta.is_zero() {
+            if elapsed.slept.is_none() {
+                match self.timer.state().clone() {
+                    State::Running {
+                        phase: Phase::Focus,
+                        remaining,
+                        ..
+                    } => {
+                        self.stats
+                            .record_focus(elapsed.delta.min(remaining), &today);
+                    }
+                    State::StopwatchRunning { .. } => {
+                        self.stats.record_timer(elapsed.delta, &today);
+                    }
+                    _ => {}
+                }
+            }
             out.extend(self.apply(Cmd::Tick(elapsed.delta)));
         }
 
         if self.timer.state().is_running() {
             if self.session_save_in == 0 {
-                session::save(&self.timer);
+                self.save_runtime_state();
                 self.session_save_in = SESSION_SAVE_TICKS;
             } else {
                 self.session_save_in -= 1;
             }
         }
         out
+    }
+
+    /// True while active running time is being credited to today's focus total.
+    pub fn is_counting_focus_time(&self) -> bool {
+        matches!(
+            self.timer.state(),
+            State::Running {
+                phase: Phase::Focus,
+                ..
+            } | State::StopwatchRunning { .. }
+        )
+    }
+
+    pub fn today_total_focus(&self) -> Duration {
+        self.stats.total_today()
+    }
+
+    pub fn today_focus_only(&self) -> Duration {
+        self.stats.focus_today()
+    }
+
+    pub fn today_timer_only(&self) -> Duration {
+        self.stats.timer_today()
+    }
+
+    pub fn today_completed_sessions(&self) -> u32 {
+        self.stats.completed_sessions()
+    }
+
+    pub fn today_date_label(&self) -> &str {
+        self.stats.date()
+    }
+
+    /// Clear today's accumulated focus totals and persist immediately.
+    pub fn reset_today_stats(&mut self) {
+        let today = crate::stats::today_date();
+        self.stats.reset_today(&today);
+        self.stats.save();
+    }
+
+    pub fn week_insights(&self) -> WeekInsights {
+        self.stats.week_insights()
+    }
+
+    pub fn available_months(&self) -> Vec<String> {
+        self.stats.available_months()
+    }
+
+    pub fn month_insights(&self, month: &str) -> MonthInsights {
+        self.stats.month_insights(month)
+    }
+
+    pub fn storage_summary(&self) -> StorageSummary {
+        self.stats.storage_summary()
+    }
+
+    /// Permanently delete an older month's focus history file and in-memory records.
+    pub fn delete_month_stats(&mut self, month: &str) -> bool {
+        self.stats.delete_month(month)
+    }
+
+    /// Persist both active session snapshots and daily focus statistics.
+    pub fn save_runtime_state(&self) {
+        session::save(&self.timer);
+        self.stats.save();
     }
 
     /// The user changed the system clock.
@@ -360,6 +450,8 @@ impl Orchestrator {
                 Effect::Ended { phase, completed } => {
                     if completed {
                         if phase == Phase::Focus {
+                            self.stats
+                                .record_completed_focus(&crate::stats::today_date());
                             self.emit(
                                 &mut out,
                                 Event::FocusEnd,
@@ -389,7 +481,7 @@ impl Orchestrator {
         }
 
         self.reconcile_dnd(&mut out);
-        session::save(&self.timer);
+        self.save_runtime_state();
         self.session_save_in = SESSION_SAVE_TICKS;
         out.push(UiEvent::Refresh);
         out

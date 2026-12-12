@@ -28,6 +28,7 @@ mod explain;
 mod orchestrator;
 mod os;
 mod session;
+mod stats;
 mod timer;
 mod ui;
 
@@ -73,6 +74,7 @@ fn main() {
 
     let first_run = config::is_first_run();
     let config = config::Config::load();
+    let stats = stats::DailyStats::load();
     let timer = if config.behavior.restore_session_on_restart {
         session::restore()
             .unwrap_or_else(|| timer::Timer::with_mode(config.behavior.default_mode.into()))
@@ -88,7 +90,7 @@ fn main() {
             "recovery: previous run exited uncleanly with DND on -> {outcome:?}"
         ));
     }
-    if let Err(e) = ui::app::run(config, timer, command, first_run) {
+    if let Err(e) = ui::app::run(config, timer, stats, command, first_run) {
         report(&format!("taskbar-focus failed to start: {e}"));
         std::process::exit(1);
     }

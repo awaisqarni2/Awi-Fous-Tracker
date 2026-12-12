@@ -17,7 +17,7 @@ use crate::config::{Config, PillSize, TaskbarDock};
 use crate::orchestrator::{Orchestrator, UiEvent};
 use crate::os::dnd::worker::DndWorker;
 use crate::os::sound;
-use crate::session;
+use crate::stats::{format_hms, DailyStats};
 use crate::timer::{Mode, Phase, Timer};
 use crate::ui::hotkeys::{self, Hotkeys};
 use crate::ui::icon::{self, OwnedIcon, Visual};
@@ -67,6 +67,7 @@ const ID_FIT_TASKBAR: usize = 1016;
 const ID_LOCK_POS: usize = 1017;
 const ID_DOCK_LEFT: usize = 1018;
 const ID_DOCK_RIGHT: usize = 1019;
+const ID_DASHBOARD: usize = 1020;
 const ID_PRESET_BASE: usize = 2000;
 
 /// The application icon, as embedded in the executable by `build.rs`.
@@ -115,6 +116,7 @@ pub struct App {
     hotkeys: Hotkeys,
     taskbar_created_msg: u32,
     settings_hwnd: Option<HWND>,
+    dashboard_hwnd: Option<HWND>,
     /// The standalone muted mark beside the clock, shown only while muted.
     mute_tray: Tray,
     mute_icon: Option<OwnedIcon>,
@@ -142,6 +144,7 @@ pub struct App {
 pub fn run(
     config: Config,
     timer: Timer,
+    stats: DailyStats,
     initial: Command,
     first_run: bool,
 ) -> windows::core::Result<()> {
@@ -199,7 +202,7 @@ pub fn run(
         let mut app = Box::new(App {
             hwnd,
             mini_hwnd: None,
-            orch: Orchestrator::new(config, timer, dnd),
+            orch: Orchestrator::new(config, timer, stats, dnd),
             tray: Tray::new(hwnd, TRAY_ID, WM_TRAY),
             current_icon: None,
             last_visual: None,
@@ -207,6 +210,7 @@ pub fn run(
             hotkeys: Hotkeys::new(hwnd),
             taskbar_created_msg,
             settings_hwnd: None,
+            dashboard_hwnd: None,
             mute_tray: Tray::new(hwnd, MUTE_TRAY_ID, WM_TRAY),
             mute_icon: None,
             alert_hwnd: None,
@@ -399,6 +403,9 @@ impl App {
         if let Some(s) = self.settings_hwnd {
             crate::ui::settings::refresh_status(s);
         }
+        if let Some(d) = self.dashboard_hwnd {
+            crate::ui::dashboard::refresh(d);
+        }
         if let Some(m) = self.mini_hwnd {
             crate::ui::mini::refresh(m, self.orch.config.display.always_on_top);
         }
@@ -578,7 +585,7 @@ impl App {
             let events = self.orch.dispatch(&Command::Pause);
             self.apply_events(events);
         } else {
-            session::save(&self.orch.timer);
+            self.orch.save_runtime_state();
         }
     }
 
@@ -631,6 +638,9 @@ impl App {
             if let Some(h) = self.settings_hwnd {
                 let _ = EnableWindow(h, enabled);
             }
+            if let Some(h) = self.dashboard_hwnd {
+                let _ = EnableWindow(h, enabled);
+            }
         }
     }
 
@@ -650,6 +660,16 @@ impl App {
                 MF_STRING | MF_DISABLED,
                 0,
                 wide(&self.orch.tooltip()).as_pcwstr(),
+            );
+            let today_line = format!(
+                "Today's focus: {}",
+                format_hms(self.orch.today_total_focus())
+            );
+            let _ = AppendMenuW(
+                menu,
+                MF_STRING | MF_DISABLED,
+                0,
+                wide(&today_line).as_pcwstr(),
             );
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
 
@@ -888,6 +908,12 @@ impl App {
             let _ = AppendMenuW(
                 menu,
                 MF_STRING,
+                ID_DASHBOARD,
+                wide("Dashboard...").as_pcwstr(),
+            );
+            let _ = AppendMenuW(
+                menu,
+                MF_STRING,
                 ID_SETTINGS,
                 wide("Settings...").as_pcwstr(),
             );
@@ -974,6 +1000,7 @@ impl App {
                 self.refresh();
             }
             ID_RESET_MINI => self.reset_mini_window(),
+            ID_DASHBOARD => self.open_dashboard(),
             ID_SETTINGS => self.open_settings(),
             ID_EXIT => unsafe {
                 let _ = DestroyWindow(self.hwnd);
@@ -989,7 +1016,7 @@ impl App {
         }
     }
 
-    fn open_settings(&mut self) {
+    pub fn open_settings(&mut self) {
         if self.confirming {
             return;
         }
@@ -1001,6 +1028,36 @@ impl App {
         }
         self.settings_hwnd = crate::ui::settings::open(self.hwnd, self as *mut App);
         self.refresh();
+    }
+
+    /// Open or focus the standalone Focus Dashboard window.
+    pub fn open_dashboard(&mut self) {
+        if self.confirming {
+            return;
+        }
+        if let Some(h) = self.dashboard_hwnd {
+            unsafe {
+                let _ = SetForegroundWindow(h);
+            }
+            return;
+        }
+        self.dashboard_hwnd = crate::ui::dashboard::open(self.hwnd, self as *mut App);
+        self.refresh();
+    }
+
+    /// Clear today's tracked focus statistics and refresh open UI surfaces.
+    pub fn reset_today_stats(&mut self) {
+        self.orch.reset_today_stats();
+        self.refresh();
+    }
+
+    /// Delete an older month's stored focus history and refresh open UI surfaces.
+    pub fn delete_month_stats(&mut self, month: &str) -> bool {
+        let deleted = self.orch.delete_month_stats(month);
+        if deleted {
+            self.refresh();
+        }
+        deleted
     }
 
     /// Called by the settings window when the user saves.
@@ -1020,6 +1077,10 @@ impl App {
 
     pub fn on_settings_closed(&mut self) {
         self.settings_hwnd = None;
+    }
+
+    pub fn on_dashboard_closed(&mut self) {
+        self.dashboard_hwnd = None;
     }
 }
 
@@ -1139,14 +1200,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
 
         WM_QUERYENDSESSION => {
             app.pause_for_system_away("shutdown");
-            session::save(&app.orch.timer);
+            app.orch.save_runtime_state();
             LRESULT(1)
         }
 
         WM_ENDSESSION => {
             if wparam.0 != 0 {
                 app.pause_for_system_away("shutdown");
-                session::save(&app.orch.timer);
+                app.orch.save_runtime_state();
             }
             LRESULT(0)
         }
@@ -1182,7 +1243,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             let _ = WTSUnRegisterSessionNotification(hwnd);
             app.pause_for_system_away("exit");
             app.mini_geometry_changed();
-            session::save(&app.orch.timer);
+            app.orch.save_runtime_state();
             crate::audit::log_stop();
             app.tray.remove();
             app.mute_tray.remove();

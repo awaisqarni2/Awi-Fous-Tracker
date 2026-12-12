@@ -30,7 +30,7 @@ pub struct Preset {
 }
 
 fn default_sessions() -> u32 {
-    4
+    2
 }
 
 impl Preset {
@@ -51,6 +51,13 @@ impl Preset {
 
 fn default_presets() -> Vec<Preset> {
     vec![
+        Preset {
+            name: "Focus 50/10".into(),
+            focus_minutes: 50.0,
+            short_break_minutes: 10.0,
+            long_break_minutes: 30.0,
+            sessions_before_long_break: 2,
+        },
         Preset {
             name: "Pomodoro 25/5".into(),
             focus_minutes: 25.0,
@@ -166,7 +173,7 @@ impl Default for Behavior {
             wake_policy: WakePolicy::Pause,
             auto_pause_on_away: true,
             start_with_windows: true,
-            default_mode: DefaultMode::Focus,
+            default_mode: DefaultMode::Timer,
         }
     }
 }
@@ -452,8 +459,8 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
-            config_version: 1,
-            active_preset: "Pomodoro 25/5".into(),
+            config_version: 2,
+            active_preset: "Focus 50/10".into(),
             presets: default_presets(),
             behavior: Behavior::default(),
             dnd: DndSettings::default(),
@@ -528,6 +535,21 @@ impl Config {
                     c.behavior.default_mode = DefaultMode::Timer;
                     c.behavior.restore_session_on_restart = true;
                     c.behavior.wake_policy = WakePolicy::Pause;
+                    let _ = c.save();
+                }
+                if c.config_version < 2 {
+                    c.config_version = 2;
+                    let focus_50 = default_presets().remove(0);
+                    if !c
+                        .presets
+                        .iter()
+                        .any(|p| p.name.eq_ignore_ascii_case(&focus_50.name))
+                    {
+                        c.presets.insert(0, focus_50.clone());
+                    }
+                    if c.active_preset.eq_ignore_ascii_case("Pomodoro 25/5") {
+                        c.active_preset = focus_50.name;
+                    }
                     let _ = c.save();
                 }
                 c
@@ -623,6 +645,14 @@ mod tests {
 
         assert_eq!(c.presets, default_presets());
         assert_eq!(c.plan().focus, Duration::from_secs(90 * 60));
+
+        let def = Config::default();
+        let plan = def.plan();
+        assert_eq!(plan.focus, Duration::from_secs(50 * 60));
+        assert_eq!(plan.short_break, Duration::from_secs(10 * 60));
+        assert_eq!(plan.long_break, Duration::from_secs(30 * 60));
+        assert_eq!(plan.sessions_before_long_break, 2);
+        assert_eq!(def.behavior.default_mode, DefaultMode::Timer);
     }
 
     #[test]

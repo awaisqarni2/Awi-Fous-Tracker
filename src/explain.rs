@@ -37,6 +37,10 @@ pub fn report() -> String {
                 d.display()
             ));
             s.push_str(&format!(
+                "  {}\\history\\YYYY-MM.toml  permanent per-month focus history (not in Temp)\n",
+                d.display()
+            ));
+            s.push_str(&format!(
                 "  {}\\activity.log    log of every change it makes\n",
                 d.display()
             ));
